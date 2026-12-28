@@ -36,8 +36,8 @@ final class FocusReportingTableView: NSTableView {
     }
 
     override func draggingEnded(_ sender: any NSDraggingInfo) {
+        // draggingEnded: 是可选回调。NSTableView 没有实现它，调用 super 会中断拖动会话的清理。
         onDragExited?()
-        super.draggingEnded(sender)
     }
 
     /// I-43：本次 super.mouseDown 期间是否发起了拖拽（由 delegate 的 pasteboardWriterForRow 置位）——

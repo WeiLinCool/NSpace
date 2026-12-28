@@ -31,5 +31,6 @@ let package = Package(
             dependencies: ["NSpaceKernel", "NSpaceContracts"] + podDeps
         ),
         .testTarget(name: "NSpaceKernelTests", dependencies: ["NSpaceKernel", "NSpaceContracts"]),
+        .testTarget(name: "NSpaceAppTests", dependencies: ["NSpaceApp"]),
     ] + podTargets + podTestTargets
 )
