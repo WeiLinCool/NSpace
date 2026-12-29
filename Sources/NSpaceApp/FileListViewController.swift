@@ -125,8 +125,8 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         tableView.allowsMultipleSelection = true
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.floatsGroupRows = true   // M26：组头悬浮
-        // 名称列弹性吃剩余宽、其余窄固定（QSpace/Finder 语义）——窄窗格四列俱全
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        // 启用横向滚动后，AppKit 会保留超出视口的旧表宽。由滚动视图按窗格计算名称列。
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.dataSource = self
         tableView.delegate = self
         tableView.target = self
@@ -149,6 +149,8 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         // 由 BlankAreaScrollView.menu(for:) 出目录级菜单。
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: Self.blankTailHeight, right: 0)
+        // 内容留白也会把滚动条上移同样的距离。只抵消轨道偏移，保留末行下方的右键区域。
+        scrollView.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: -Self.blankTailHeight, right: 0)
         scrollView.onBlankMenu = { [weak self] in self?.buildMenu(clickedRow: -1) }
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
@@ -214,10 +216,10 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
                            rightAlign: Bool = false, sortable: Bool = false) {
         let col = NSTableColumn(identifier: .init(id))
         col.title = title
-        let saved = Preferences.columnWidths[id]
+        let saved = id == "name" ? nil : Preferences.columnWidths[id]
         col.width = max(min, saved ?? width)
         col.minWidth = min
-        col.resizingMask = [.userResizingMask, .autoresizingMask]
+        col.resizingMask = .userResizingMask
         if sortable { col.sortDescriptorPrototype = NSSortDescriptor(key: id, ascending: true) }
         if rightAlign { col.headerCell.alignment = .right }
         tableView.addTableColumn(col)
@@ -235,6 +237,7 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
                       rightAlign: c.right, sortable: c.sortable)
         }
         isRebuildingColumns = false
+        scrollView.resetColumnFit(preferredNameWidth: Preferences.columnWidths["name"])
         syncSortIndicatorFromModel()   // I-58：列被移除再加回，指示器会丢，须重挂
         tableView.reloadData()
     }
@@ -967,10 +970,15 @@ extension FileListViewController: NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableViewColumnDidResize(_ notification: Notification) {
-        guard !isRebuildingColumns, tableView.inLiveResize,
-              let col = notification.userInfo?["NSTableColumn"] as? NSTableColumn else { return }
+        // inLiveResize 反映窗口缩放。只有用户正在拖动的列头才应保存为偏好。
+        guard !isRebuildingColumns, let index = tableView.headerView?.resizedColumn,
+              tableView.tableColumns.indices.contains(index),
+              let col = notification.userInfo?["NSTableColumn"] as? NSTableColumn,
+              tableView.tableColumns[index] === col else { return }
+        let id = col.identifier.rawValue
+        if id == "name" { scrollView.preferredNameWidth = col.width }
         var widths = Preferences.columnWidths
-        widths[col.identifier.rawValue] = col.width
+        widths[id] = col.width
         Preferences.columnWidths = widths
     }
 

@@ -409,6 +409,46 @@ final class BlankAreaScrollView: NSScrollView {
     /// 空白区右键 → 目录级菜单（由 FileListViewController 提供，与 clickedRow: -1 同一份）
     var onBlankMenu: (() -> NSMenu?)?
 
+    // 保存的是用户手动设定的宽度。自动缩放只影响当前窗格，不写回其他窗格的偏好。
+    var preferredNameWidth: CGFloat?
+    private var lastRemainingWidth: CGFloat?
+
+    func resetColumnFit(preferredNameWidth: CGFloat?) {
+        self.preferredNameWidth = preferredNameWidth
+        lastRemainingWidth = nil
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        guard let table = documentView as? NSTableView,
+              let name = table.tableColumn(withIdentifier: .init("name")),
+              (table.headerView?.resizedColumn ?? -1) < 0 else { return }
+
+        // 传统滚动条有时挤缩 clip，有时计入 inset，按真实可用宽度计算。
+        let insets = contentView.contentInsets
+        let available = contentView.bounds.width - insets.left - insets.right
+        guard available > 0 else { return }
+        let fixed = table.tableColumns.reduce(CGFloat.zero) { $0 + ($1 === name ? 0 : $1.width) }
+        let spacing = CGFloat(table.numberOfColumns) * table.intercellSpacing.width
+        let remaining = floor(available - fixed - spacing)
+        guard remaining != lastRemainingWidth else { return }
+        lastRemainingWidth = remaining
+        let width = max(name.minWidth, min(preferredNameWidth ?? remaining, remaining))
+        if name.width != width { name.width = width }
+    }
+
+    override func tile() {
+        super.tile()
+        // 横向溢出时让文件行止于滚动条上沿，隐藏时由 AppKit 恢复全部可见高度。
+        guard let bar = horizontalScroller, !bar.isHidden else { return }
+        let top = convert(bar.bounds, from: bar).minY
+        let clip = contentView.frame
+        if top > clip.minY, top < clip.maxY {
+            contentView.frame.size.height = top - clip.minY
+        }
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         onBlankMenu?() ?? super.menu(for: event)
     }
