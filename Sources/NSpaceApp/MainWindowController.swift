@@ -20,8 +20,8 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
     let stashShelf: StashShelfController
     /// 自绘顶部甲板（M17）：标签条 28 + 图标工具条 36
     let deck = TopDeckView()
-    /// 工作区管理器（M17）：窗口内 [SessionWindow] + activeIndex，切换=快照当前→恢复目标
-    private(set) var workspaces: WorkspaceManager!
+    /// 同一排标签和快捷键始终操作当前窗格。
+    var workspaces: WorkspaceManager { grid.activeWorkspaces }
 
     /// 手工 NSSplitView（弃 NSSplitViewController：其恢复/调宽会在 splitView 上留必需
     /// 等式约束，布局扰动时反推窗口坍缩——UI 探针实锤 W==320/W==220/H==52 泄漏）
@@ -178,8 +178,6 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
             self.deck.validateActions(hasSelection: self.grid.activePane.currentSelectionCount > 0)
         }
 
-        // 工作区管理器：以当前 grid 快照播种单工作区（grid.view 已 loadView，窗格池就位）
-        workspaces = WorkspaceManager(initial: grid.sessionWindow())
         updateTitle(for: initialDirectory)
         refreshWorkspaceTabs()
         // I-44：openWindow(selecting:) 传入的待选中项——视图模式感知定位（原 select 参数被整段丢弃，
@@ -346,9 +344,8 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
 
     // MARK: 工作区标签（M17：自管 WorkspaceManager；⌘T/⌘W/循环 + 标签条钮都走这里）
 
-    /// 切换前把 grid 实时快照与导航历史回灌活动槽（否则切走的工作区丢失未落盘状态/后退栈）
     private func snapshotIntoActive() {
-        workspaces.syncActive(grid.sessionWindow(), histories: grid.sessionHistories())
+        grid.syncActiveWorkspace()
     }
 
     private func refreshWorkspaceTabs() {
@@ -364,68 +361,47 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
         openWorkspaceTab(at: nil)
     }
 
-    /// 新建工作区标签 = **复制当前工作区**：同一布局，每个可见窗格继承它当前的
-    /// 路径 / 排序 / 隐藏 / 视图模式。`directory` 非空时只把**活动窗格**换到那个目录
-    /// （外部打开走这条：v0.19.26 起它落在工作区标签上，不再往窗格里塞看不见的标签）。
-    ///
-    /// `allowEvictingOldest` 为 false 时，已达工作区上限就**不新建**、改为把活动窗格就地导航过去：
-    /// 外部打开由别的 App 触发，不该因为对方点了「在访达中显示」就把用户排在最前的工作区顶掉。
-    ///
-    /// 旧版 ⌘T 只播种一个窗格、只抄路径，排序等全部回落到全局默认偏好（从未设过 → 恒为「名称」）；
-    /// 其余窗格由窗格池的旧内容补位——于是"右窗格记住了修改日期、左窗格没有"（用户报告）。
+    /// 只应用当前窗格的目标标签。关闭后台标签时连当前的视图和焦点也不动。
+    private func finishWorkspaceChange(restore: Bool = true) {
+        if restore {
+            grid.restoreActiveWorkspace()
+            focusActivePane()
+        }
+        refreshWorkspaceTabs()
+        syncDeck()
+        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+    }
+
+    /// 新标签沿用当前窗格的排序、视图和导航历史。外部打开不能挤掉旧标签。
     func openWorkspaceTab(at directory: URL?, allowEvictingOldest: Bool = true) {
         snapshotIntoActive()
         let limit = Preferences.workspaceTabLimit
         if !allowEvictingOldest, limit > 0, workspaces.count >= limit {
             if let directory { grid.activePane.navigate(to: directory) }
-            refreshWorkspaceTabs()
             focusActivePane()
-            syncDeck()
-            (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+            finishWorkspaceChange(restore: false)
             return
         }
-        let current = grid.sessionWindow()
-        let activeIndex = current.activePaneIndex
-        // 直接拿窗格现态造快照（而不是另手抄一遍字段）：PaneGridController.restoreSession
-        // 靠「目标态 == 现态」判定跳过重建，两处字段一旦漂开，那条跳过就会失效而且没人察觉。
-        let fresh = SessionWindow(
-            layoutRaw: current.layoutRaw,
-            panes: grid.visiblePanes.enumerated().map { i, pane in
-                var sp = pane.sessionPane()
-                if i == activeIndex, let directory { sp.tab.path = directory.path }
-                return sp
-            },
-            activePaneIndex: activeIndex)
-        workspaces.append(fresh, limit: limit, histories: grid.sessionHistories())
-        grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories)
-        refreshWorkspaceTabs()
-        focusActivePane()
-        syncDeck()
-        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+        var fresh = workspaces.activeState
+        if let directory { fresh.tab.path = directory.path }
+        workspaces.append(fresh, limit: limit, history: workspaces.activeHistory)
+        finishWorkspaceChange()
     }
 
     func switchWorkspace(to index: Int) {
-        guard index != workspaces.activeIndex else { return }
+        guard (0..<workspaces.count).contains(index), index != workspaces.activeIndex else { return }
         snapshotIntoActive()
         workspaces.switchTo(index)
-        grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories)
-        refreshWorkspaceTabs()
-        focusActivePane()
-        syncDeck()
-        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+        finishWorkspaceChange()
     }
 
     func closeWorkspace(at index: Int) {
+        guard (0..<workspaces.count).contains(index) else { return }
         snapshotIntoActive()
         let wasActive = index == workspaces.activeIndex
         if workspaces.close(at: index) {
-            if wasActive { grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories) }
-            refreshWorkspaceTabs()
-            focusActivePane()
-            syncDeck()
-            (NSApp.delegate as? AppDelegate)?.noteStateChanged()
-        } else {
-            // 最后一个工作区 → 关窗（⌘W 语义）
+            finishWorkspaceChange(restore: wasActive)
+        } else if grid.visiblePaneCount == 1 {
             window?.performClose(nil)
         }
     }
@@ -437,44 +413,27 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
     @objc func reopenClosedWorkspaceTab(_ sender: Any?) {
         snapshotIntoActive()
         guard workspaces.reopenLastClosed(limit: Preferences.workspaceTabLimit) else { NSSound.beep(); return }
-        grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories)
-        refreshWorkspaceTabs()
-        focusActivePane()
-        syncDeck()
-        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+        finishWorkspaceChange()
     }
 
     func duplicateWorkspace(at index: Int) {
         snapshotIntoActive()
         workspaces.duplicate(at: index, limit: Preferences.workspaceTabLimit)
-        grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories)
-        refreshWorkspaceTabs()
-        focusActivePane()
-        syncDeck()
-        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+        finishWorkspaceChange()
     }
 
     func closeOtherWorkspaces(keeping index: Int) {
         snapshotIntoActive()
+        let changeActive = index != workspaces.activeIndex
         workspaces.closeOthers(keeping: index)
-        grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories)
-        refreshWorkspaceTabs()
-        focusActivePane()
-        syncDeck()
-        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+        finishWorkspaceChange(restore: changeActive)
     }
 
     func closeWorkspacesToRight(of index: Int) {
         snapshotIntoActive()
-        let prevActive = workspaces.activeIndex
+        let changeActive = workspaces.activeIndex > index
         workspaces.closeToRight(of: index)
-        if prevActive > index {
-            grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories)
-        }
-        refreshWorkspaceTabs()
-        focusActivePane()
-        syncDeck()
-        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+        finishWorkspaceChange(restore: changeActive)
     }
 
     /// ⌘1..9 数字直达（I-13）：菜单项 tag = 工作区下标；越界由 switchTo 守卫忽略
@@ -503,26 +462,15 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
         guard workspaces.count > 1 else { return }
         snapshotIntoActive()
         workspaces.cycle(backward: backward)
-        grid.restoreSession(workspaces.activeState, histories: workspaces.activeHistories)
-        refreshWorkspaceTabs()
-        focusActivePane()
-        syncDeck()
-        (NSApp.delegate as? AppDelegate)?.noteStateChanged()
+        finishWorkspaceChange()
     }
 
-    /// AppDelegate 会话恢复入口：用工作区数组重建本窗口
     func restoreWorkspaces(_ ws: SessionWorkspaces) {
-        guard !ws.workspaces.isEmpty else { return }
-        workspaces = WorkspaceManager(states: ws.workspaces, activeIndex: ws.activeWorkspace)
-        grid.restoreSession(workspaces.activeState)
-        deck.updateWorkspaces(titles: workspaces.titles(), toolTips: workspaces.toolTips(), active: workspaces.activeIndex)
-        syncDeck()
+        grid.restoreWorkspaces(ws)
     }
 
-    /// AppDelegate 会话保存入口：先回灌活动槽再交出全体工作区
     func workspaceSnapshot() -> SessionWorkspaces {
-        snapshotIntoActive()
-        return SessionWorkspaces(workspaces: workspaces.states, activeWorkspace: workspaces.activeIndex)
+        grid.workspaceSnapshot()
     }
 
     // MARK: Tab 键循环窗格焦点 + ⌃⇥ 循环工作区（文本编辑中放行）

@@ -49,6 +49,11 @@ final class PaneGridController: NSViewController {
     private(set) var layout: PaneLayout = .single
     /// 窗格池：最多 4 个，懒创建，切布局不销毁
     private var pool: [PaneViewController] = []
+    // 每个窗格的标签独立。恢复会话时可先保留尚未显示的标签，不为它们启动目录监听。
+    private var tabGroups: [WorkspaceManager] = []
+    // 安装浏览上下文会同步触发位置/焦点回调。在全部就绪前不要把半成品写回标签。
+    private var restoringTabs = false
+    var activeWorkspaces: WorkspaceManager { tabGroups[activePaneIndex] }
     private(set) var activePaneIndex = 0
     private let initialDirectory: URL
 
@@ -110,20 +115,25 @@ final class PaneGridController: NSViewController {
                 return self.isPaneActive(pane)
             }
             pane.onRequestFocus = { [weak self, weak pane] in
-                guard let self, let pane, let i = self.pool.firstIndex(where: { $0 === pane }) else { return }
+                guard let self, !self.restoringTabs, let pane,
+                      let i = self.pool.firstIndex(where: { $0 === pane }) else { return }
                 self.setActivePane(i, focusContent: false)
             }
             pane.onLocationChange = { [weak self, weak pane] url in
                 guard let self, let pane else { return }
-                if pane === self.activePane { self.onActiveLocationChange?(url) }
+                if !self.restoringTabs, pane === self.activePane { self.onActiveLocationChange?(url) }
             }
             pane.onStatusChange = { [weak self, weak pane] in
                 guard let self, let pane else { return }
-                if pane === self.activePane { self.onActiveStatusChange?() }
+                if !self.restoringTabs, pane === self.activePane { self.onActiveStatusChange?() }
+            }
+            if tabGroups.indices.contains(index) {
+                pane.restoreSession(tabGroups[index].activeState)
+            } else {
+                tabGroups.append(WorkspaceManager(initial: pane.sessionPane()))
             }
             addChild(pane)
             pool.append(pane)
-            _ = index
         }
     }
 
@@ -227,7 +237,7 @@ final class PaneGridController: NSViewController {
         }
         // 同窗格点击：不重推位置/状态。窗格内选中变化本就经 pane.onStatusChange 更新甲板，
         // 此处再推一次是"改选中前的旧值" → 双刷卡顿（I-33）；跨窗格切换才需要这一推。
-        guard !sameAsActive else { return }
+        guard !sameAsActive, !restoringTabs else { return }
         onActiveLocationChange?(activePane.activeTab.browser.current)
         onActiveStatusChange?()
     }
@@ -297,26 +307,60 @@ final class PaneGridController: NSViewController {
                       activePaneIndex: activePaneIndex)
     }
 
-    func sessionHistories() -> [(back: [URL], forward: [URL])] {
-        visiblePanes.map { $0.browserHistorySnapshot() }
+    func syncActiveWorkspace() {
+        activeWorkspaces.syncActive(activePane.sessionPane(), history: activePane.browserHistorySnapshot())
     }
 
-    func restoreSession(_ w: SessionWindow, histories: [(back: [URL], forward: [URL])] = []) {
-        _ = view  // 先强制 loadView（窗格池就位）
-        if let l = PaneLayout(rawValue: w.layoutRaw) { apply(layout: l) }
-        for (i, (pane, sp)) in zip(visiblePanes, w.panes).enumerated() {
-            // 目标态与窗格现态**逐字段相同** → 不重建：保住浏览历史 / 选中 / 滚动位置。
-            // 「新建工作区 = 复制当前工作区」会拿现态原样造快照，只有活动窗格可能换路径；
-            // 无条件 installTab 会把用户根本没碰的那些窗格连 BrowserState 一起换新——
-            // 切回去 ⌘[ 后退失灵、选中消失、列表滚回顶部。外部打开默认走这条，每次都中。
-            if pane.sessionPane() != sp {
-                pane.restoreSession(sp)
-            }
-            if histories.indices.contains(i) {
-                pane.restoreBrowserHistory(back: histories[i].back, forward: histories[i].forward)
-            }
+    /// 切标签只恢复当前窗格；切换布局、重建其他窗格仅在整窗会话恢复时发生。
+    func restoreActiveWorkspace() {
+        let pane = activePane
+        let state = activeWorkspaces.activeState
+        let history = activeWorkspaces.activeHistory
+        restoringTabs = true
+        if pane.sessionPane() != state { pane.restoreSession(state) }
+        restoringTabs = false
+        // 前后退栈恢复后，refreshChrome 再统一上报当前位置。
+        pane.restoreBrowserHistory(back: history.back, forward: history.forward)
+    }
+
+    func workspaceSnapshot() -> SessionWorkspaces {
+        for (index, pane) in pool.enumerated() {
+            tabGroups[index].syncActive(pane.sessionPane(), history: pane.browserHistorySnapshot())
         }
-        setActivePane(min(max(0, w.activePaneIndex), layout.paneCount - 1))
+        let primary = tabGroups[0].snapshot
+        let current = sessionWindow()
+        let windows = primary.tabs.map { tab in
+            var window = current
+            window.panes[0] = tab
+            return window
+        }
+        let secondary = tabGroups.dropFirst().map { $0.snapshot }
+        return SessionWorkspaces(workspaces: windows, activeWorkspace: primary.activeIndex,
+                                 secondaryPaneTabs: secondary)
+    }
+
+    func restoreWorkspaces(_ saved: SessionWorkspaces) {
+        guard !saved.workspaces.isEmpty else { return }
+        restoringTabs = true
+        _ = view
+        let index = min(max(0, saved.activeWorkspace), saved.workspaces.count - 1)
+        let window = saved.workspaces[index]
+        if let layout = PaneLayout(rawValue: window.layoutRaw) { apply(layout: layout) }
+        let savedCount = saved.secondaryPaneTabs.map { $0.count + 1 }
+            ?? saved.workspaces.map { $0.panes.count }.max() ?? 1
+        let count = min(PaneLayout.quad.paneCount, max(pool.count, savedCount))
+        tabGroups = (0..<count).map { i in
+            WorkspaceManager(restoring: saved.tabs(forPane: i))
+                ?? WorkspaceManager(initial: pool.indices.contains(i) ? pool[i].sessionPane() : activePane.sessionPane())
+        }
+        for (i, pane) in pool.enumerated() {
+            let state = tabGroups[i].activeState
+            if pane.sessionPane() != state { pane.restoreSession(state) }
+        }
+        setActivePane(min(max(0, window.activePaneIndex), layout.paneCount - 1))
+        restoringTabs = false
+        onActiveLocationChange?(activePane.activeTab.browser.current)
+        onActiveStatusChange?()
     }
 
     // MARK: 菜单命令

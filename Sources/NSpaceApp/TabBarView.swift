@@ -1,6 +1,6 @@
 import AppKit
 
-/// 每窗格紧凑标签栏：选择/新建/关闭/中键关闭（QSpace 每窗格独立标签语义）
+/// 顶部紧凑标签栏：选择、新建、关闭及中键关闭。
 @MainActor
 final class TabBarView: NSView {
     var onSelect: ((Int) -> Void)?
@@ -101,12 +101,14 @@ final class TabBarView: NSView {
     /// 经窗口真实派发的点击 `点后活动 1→1`，用户症状原样复现。
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        // 已经命中胶囊 / 加号 / 配件 → 照旧
-        if hit !== self, hit !== scroll, hit !== scroll.contentView, hit !== stack { return hit }
-        // 命中的是空白：按 x 找胶囊
+        // hitTest 的入参属于父视图。侧栏收起时标签栏会为红绿灯右移 80pt。
+        let local = convert(point, from: superview)
+        guard scroll.frame.contains(local) else { return hit }  // 保留加号和配件的原生命中
         for case let item as TabItemView in stack.arrangedSubviews where !item.isHidden {
-            let r = item.convert(item.bounds, to: self)
-            if point.x >= r.minX, point.x <= r.maxX, bounds.contains(point) { return item }
+            let p = item.convert(local, from: self)
+            if p.x >= item.bounds.minX, p.x < item.bounds.maxX {
+                return item.target(at: p)
+            }
         }
         return hit
     }
@@ -259,6 +261,7 @@ private final class TabItemView: NSView {
             closeButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 12),
+            closeButton.heightAnchor.constraint(equalToConstant: 16),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -330,6 +333,12 @@ private final class TabItemView: NSView {
     /// （注：我一度认定是胶囊里的 NSTextField 吞掉了点击——真机 hitTest 实测标签是穿透的，
     /// 那条根因不成立，对应改动已撤。）
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // 标题栏的滚动视图可能截住命中。可见的关闭钮优先，其余高度仍可选中标签。
+    func target(at point: NSPoint) -> NSView {
+        if closable, !closeButton.isHidden, closeButton.frame.contains(point) { return closeButton }
+        return self
+    }
 
     override func mouseDown(with event: NSEvent) {
         onSelect?()

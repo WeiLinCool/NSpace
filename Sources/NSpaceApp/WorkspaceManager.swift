@@ -1,46 +1,45 @@
 import Foundation
 import SessionStore
 
-/// 工作区管理器（M17：工作区标签从原生 NSWindow tabbing 迁出 → 自管）。
-/// 持有窗口内的 `[SessionWindow]`（每个工作区 = 一份完整分屏布局快照）+ activeIndex。
-/// 纯状态与簿记，无 UI：MainWindowController 据此驱动单一 grid（切换=快照当前→恢复目标）。
+/// 一个窗格的顶部标签。只有当前标签挂载视图，其他标签只保存目录状态与前后退历史。
 @MainActor
 final class WorkspaceManager {
-    /// 全部工作区快照；活动工作区的实时状态由 MainWindowController 在切换前经 syncActive 回灌
-    private(set) var states: [SessionWindow]
-    private var slotIDs: [UUID]
-    private var historyCache: [UUID: [(back: [URL], forward: [URL])]] = [:]
+    typealias History = (back: [URL], forward: [URL])
+    private struct Entry {
+        var pane: SessionPane
+        var history: History = ([], [])
+    }
+
+    private var entries: [Entry]
     private(set) var activeIndex: Int
-    /// 最近关闭的工作区快照栈（供 ⇧⌘T 恢复，上限 20）
-    private var closedStack: [(state: SessionWindow, histories: [(back: [URL], forward: [URL])])] = []
-    /// 活跃历史（MRU，首位=最近）：关闭活动工作区后回退到"上一个活跃"而非索引邻居（I-21 用户语义）
+    private var closedStack: [Entry] = []
+    /// 最近使用的标签排在最前，关闭当前标签时优先返回上一次访问的位置。
     private var mru: [Int]
 
-    init(initial: SessionWindow) {
-        self.states = [initial]
-        self.slotIDs = [UUID()]
-        self.activeIndex = 0
-        self.mru = [0]
+    init(initial: SessionPane) {
+        entries = [Entry(pane: initial)]
+        activeIndex = 0
+        mru = [0]
     }
 
-    init(states: [SessionWindow], activeIndex: Int) {
-        precondition(!states.isEmpty, "工作区数组不得为空")
-        self.states = states
-        self.slotIDs = states.map { _ in UUID() }
-        self.activeIndex = min(max(0, activeIndex), states.count - 1)
-        self.mru = [self.activeIndex]
+    init?(restoring tabs: SessionPaneTabs) {
+        guard !tabs.tabs.isEmpty else { return nil }
+        entries = tabs.tabs.map { Entry(pane: $0) }
+        activeIndex = min(max(0, tabs.activeIndex), entries.count - 1)
+        mru = [activeIndex]
     }
 
-    var count: Int { states.count }
-    var activeState: SessionWindow { states[activeIndex] }
-    var activeHistories: [(back: [URL], forward: [URL])] {
-        historyCache[slotIDs[activeIndex]] ?? []
-    }
+    var count: Int { entries.count }
+    var activeState: SessionPane { entries[activeIndex].pane }
+    var activeHistory: History { entries[activeIndex].history }
     var canReopenClosed: Bool { !closedStack.isEmpty }
+    var snapshot: SessionPaneTabs {
+        SessionPaneTabs(tabs: entries.map { $0.pane }, activeIndex: activeIndex)
+    }
 
     /// 工作区标签标题 = 目录名；仅当存在不同路径共享同一末尾目录名时才带父目录区分（避免"documents | documents"歧义）
     func titles() -> [String] {
-        let paths = states.map(Self.activePath(of:))
+        let paths = entries.map { $0.pane.tab.path }
         let baseNames = paths.map { p -> String in
             guard !p.isEmpty else { return "—" }
             return p == "/" ? "/" : (p as NSString).lastPathComponent
@@ -60,30 +59,11 @@ final class WorkspaceManager {
     }
 
     func toolTips() -> [String] {
-        states.map { w in
-            let names = w.panes.map { ($0.tab.path as NSString).abbreviatingWithTildeInPath }
-            return names.joined(separator: " | ")
-        }
+        entries.map { ($0.pane.tab.path as NSString).abbreviatingWithTildeInPath }
     }
 
-    private static func activePath(of w: SessionWindow) -> String {
-        let pane = w.panes.indices.contains(w.activePaneIndex) ? w.panes[w.activePaneIndex] : w.panes.first
-        return pane?.tab.path ?? ""
-    }
-
-    static func title(of w: SessionWindow) -> String {
-        let path = activePath(of: w)
-        guard !path.isEmpty else { return "—" }
-        return path == "/" ? "/" : (path as NSString).lastPathComponent
-    }
-
-    /// 切换前把 grid 当前实时快照与导航历史回灌到活动槽（否则切走的工作区丢失未落盘状态/后退栈）
-    func syncActive(_ snapshot: SessionWindow, histories: [(back: [URL], forward: [URL])]? = nil) {
-        guard states.indices.contains(activeIndex) else { return }
-        states[activeIndex] = snapshot
-        if let histories {
-            historyCache[slotIDs[activeIndex]] = histories
-        }
+    func syncActive(_ pane: SessionPane, history: History) {
+        entries[activeIndex] = Entry(pane: pane, history: history)
     }
 
     /// 记录活跃（去重前插；所有 activeIndex 变更处都要过这里）
@@ -92,45 +72,42 @@ final class WorkspaceManager {
         mru.insert(index, at: 0)
     }
 
-    /// 追加新工作区并置为活动；limit>0 且超限则覆盖最老（移除 index 0，QSpace 语义）。
-    func append(_ w: SessionWindow, limit: Int, histories: [(back: [URL], forward: [URL])] = []) {
-        let id = UUID()
-        states.append(w)
-        slotIDs.append(id)
-        if !histories.isEmpty { historyCache[id] = histories }
-        if limit > 0, states.count > limit {
-            let dropped = states.count - limit
-            for removedID in slotIDs.prefix(dropped) { historyCache.removeValue(forKey: removedID) }
-            states.removeFirst(dropped)
-            slotIDs.removeFirst(dropped)
+    func append(_ pane: SessionPane, limit: Int, history: History) {
+        append(Entry(pane: pane, history: history), limit: limit)
+    }
+
+    private func append(_ entry: Entry, limit: Int) {
+        entries.append(entry)
+        if limit > 0, entries.count > limit {
+            let dropped = entries.count - limit
+            entries.removeFirst(dropped)
             mru = mru.compactMap { $0 >= dropped ? $0 - dropped : nil }
         }
-        activeIndex = states.count - 1
+        activeIndex = entries.count - 1
         touch(activeIndex)
     }
 
     /// 切到指定工作区（越界忽略）
     func switchTo(_ index: Int) {
-        guard states.indices.contains(index) else { return }
+        guard entries.indices.contains(index) else { return }
         activeIndex = index
         touch(index)
     }
 
-    /// 关闭指定工作区；返回 false 表示这是最后一个（调用方应关窗）。
+    private func rememberClosed(at index: Int) {
+        closedStack.append(entries.remove(at: index))
+        if closedStack.count > 20 { closedStack.removeFirst() }
+    }
+
     @discardableResult
     func close(at index: Int) -> Bool {
-        guard states.count > 1, states.indices.contains(index) else { return false }
-        let removedState = states.remove(at: index)
-        let removedID = slotIDs.remove(at: index)
-        let removedHist = historyCache.removeValue(forKey: removedID) ?? []
-        closedStack.append((removedState, removedHist))
-        if closedStack.count > 20 { closedStack.removeFirst() }
-
+        guard entries.count > 1, entries.indices.contains(index) else { return false }
+        rememberClosed(at: index)
         let wasActive = index == activeIndex
         mru.removeAll { $0 == index }
         mru = mru.map { $0 > index ? $0 - 1 : $0 }
         if wasActive {
-            activeIndex = mru.first ?? min(index, states.count - 1)
+            activeIndex = mru.first ?? min(index, entries.count - 1)
         } else if index < activeIndex {
             activeIndex -= 1
         }
@@ -142,50 +119,51 @@ final class WorkspaceManager {
     @discardableResult
     func reopenLastClosed(limit: Int) -> Bool {
         guard let item = closedStack.popLast() else { return false }
-        append(item.state, limit: limit, histories: item.histories)
+        append(item, limit: limit)
         return true
     }
 
-    /// 复制指定工作区标签（右键菜单）
     func duplicate(at index: Int, limit: Int) {
-        guard states.indices.contains(index) else { return }
-        let id = slotIDs[index]
-        append(states[index], limit: limit, histories: historyCache[id] ?? [])
+        guard entries.indices.contains(index) else { return }
+        append(entries[index], limit: limit)
     }
 
-    /// 关闭除指定下标以外的其他工作区
     func closeOthers(keeping index: Int) {
-        guard states.indices.contains(index), states.count > 1 else { return }
-        for i in (0..<states.count).reversed() where i != index {
-            let s = states.remove(at: i)
-            let id = slotIDs.remove(at: i)
-            let h = historyCache.removeValue(forKey: id) ?? []
-            closedStack.append((s, h))
-        }
-        if closedStack.count > 20 { closedStack.removeFirst(closedStack.count - 20) }
+        guard entries.indices.contains(index), count > 1 else { return }
+        for i in entries.indices.reversed() where i != index { rememberClosed(at: i) }
         activeIndex = 0
         mru = [0]
     }
 
-    /// 关闭指定下标右侧的全部工作区
     func closeToRight(of index: Int) {
-        guard states.indices.contains(index), index + 1 < states.count else { return }
-        for i in ((index + 1)..<states.count).reversed() {
-            let s = states.remove(at: i)
-            let id = slotIDs.remove(at: i)
-            let h = historyCache.removeValue(forKey: id) ?? []
-            closedStack.append((s, h))
-        }
-        if closedStack.count > 20 { closedStack.removeFirst(closedStack.count - 20) }
+        guard entries.indices.contains(index), index + 1 < count else { return }
+        for i in ((index + 1)..<count).reversed() { rememberClosed(at: i) }
         if activeIndex > index { activeIndex = index }
-        mru = mru.filter { $0 < states.count }
-        if mru.isEmpty { mru = [activeIndex] }
+        mru = mru.filter { $0 < count }
+        touch(activeIndex)
     }
 
     /// 循环切换（⌃⇥ / ⌃⇧⇥）
     func cycle(backward: Bool) {
-        guard states.count > 1 else { return }
-        activeIndex = (activeIndex + (backward ? -1 : 1) + states.count) % states.count
+        guard entries.count > 1 else { return }
+        activeIndex = (activeIndex + (backward ? -1 : 1) + entries.count) % entries.count
         touch(activeIndex)
+    }
+}
+
+extension SessionWorkspaces {
+    /// 旧版同一窗口的各列共享一个标签下标。按列投影，保留同名标签及各自的排序、视图设置。
+    func tabs(forPane index: Int) -> SessionPaneTabs {
+        if index > 0, let secondaryPaneTabs, secondaryPaneTabs.indices.contains(index - 1) {
+            return secondaryPaneTabs[index - 1]
+        }
+        var tabs: [SessionPane] = []
+        let activeSlot = min(max(0, activeWorkspace), max(0, workspaces.count - 1))
+        var selected = 0
+        for (slot, workspace) in workspaces.enumerated() where workspace.panes.indices.contains(index) {
+            if slot == activeSlot { selected = tabs.count }
+            tabs.append(workspace.panes[index])
+        }
+        return SessionPaneTabs(tabs: tabs, activeIndex: selected)
     }
 }

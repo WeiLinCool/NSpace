@@ -29,13 +29,9 @@ final class PaneViewController: NSViewController {
         }
     }
 
-    /// 这个窗格唯一的浏览上下文。
-    ///
-    /// v0.19.26 起窗格内不再有多标签（M13 的「每窗格多标签」退役）。Optional 只为满足
-    /// init 顺序——`installTab` 里的回调要捕获已完成初始化的 self；装好之后恒非空。
+    /// 每个窗格只挂载当前标签的浏览上下文，其余标签在网格中保存为快照。
+    /// installTab 的回调需要在 self 初始化后安装，装好后恒非空。
     private var tab: Tab?
-    /// 当前浏览上下文。名字沿用 `activeTab`：多标签没了但"这个窗格正在浏览的那个上下文"
-    /// 的语义没变，且全仓两百余处调用点因此一行不用改。
     var activeTab: Tab { tab! }
 
     /// 位置变化上抛（窗口标题）

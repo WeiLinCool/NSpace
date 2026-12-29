@@ -21,11 +21,8 @@ public struct SessionTab: Sendable, Codable, Equatable {
     }
 }
 
-/// 一个窗格 = 一个浏览上下文。
-///
-/// v0.19.26 起窗格内不再有多标签（M13 的「每窗格多标签」退役：产品定位只认窗口级工作区标签，
-/// 而窗格标签栏默认隐藏、建出来的标签用户看不见，外部打开又一直往里堆——用户报告
-/// 「⌥⌘T 没反应」「这个好像没什么作用」）。外部打开改落到工作区标签，那一层本来就可见可关。
+/// 当前窗格只挂载一个浏览上下文，切换由顶部共用的标签栏驱动。
+/// 仍能读取早期窗格内嵌标签栏保存的活动项。
 public struct SessionPane: Sendable, Codable, Equatable {
     public var tab: SessionTab
 
@@ -71,15 +68,28 @@ public struct SessionWindow: Sendable, Codable, Equatable {
     }
 }
 
-/// 一个 OS 窗口 = 一组工作区（M17：工作区标签迁出原生 NSWindow tabbing → 自管）。
-/// 每个工作区复用 SessionWindow 编码（布局+窗格+标签+路径+排序+视图模式）。
+/// 第二个及以后的窗格各自保存标签列表，顺序与窗格池一致。
+public struct SessionPaneTabs: Sendable, Codable, Equatable {
+    public var tabs: [SessionPane]
+    public var activeIndex: Int
+
+    public init(tabs: [SessionPane], activeIndex: Int) {
+        self.tabs = tabs
+        self.activeIndex = activeIndex
+    }
+}
+
+/// 维持旧窗口格式作为主窗格的标签列表，附加窗格的标签单独保存。
 public struct SessionWorkspaces: Sendable, Codable, Equatable {
     public var workspaces: [SessionWindow]
     public var activeWorkspace: Int
+    /// nil 表示旧版整窗工作区，恢复时按每个窗格的位置拆分。
+    public var secondaryPaneTabs: [SessionPaneTabs]?
 
-    public init(workspaces: [SessionWindow], activeWorkspace: Int) {
+    public init(workspaces: [SessionWindow], activeWorkspace: Int, secondaryPaneTabs: [SessionPaneTabs]? = nil) {
         self.workspaces = workspaces
         self.activeWorkspace = activeWorkspace
+        self.secondaryPaneTabs = secondaryPaneTabs
     }
 }
 
