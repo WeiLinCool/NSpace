@@ -25,14 +25,11 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
 
     /// 手工 NSSplitView（弃 NSSplitViewController：其恢复/调宽会在 splitView 上留必需
     /// 等式约束，布局扰动时反推窗口坍缩——UI 探针实锤 W==320/W==220/H==52 泄漏）
-    private let mainSplit = NSSplitView()
+    private let mainSplit = SidebarSplitView()
     let sidebarWrap = NSVisualEffectView()   // internal：UISelfTest I-22 断言需度量可见性
     /// 右列容器：甲板压顶 + 窗格矩阵铺底（唯一垂直分割线由此列与左列共界）
     private let contentColumn = NSView()
     private var savedSidebarWidth: CGFloat = 200
-    /// I-22：折叠状态完全自管。绝不走 NSSplitView 的 collapse 机制——它把折叠记在私有状态里，
-    /// isHidden 会被后续布局重新盖回（实测宽度已恢复 202 仍 hidden=true），展开永远失败。
-    private var sidebarCollapsedState = false
     private var keyMonitor: Any?
 
     init(kernel: OperationKernel, frecencyStore: FrecencyStore? = nil,
@@ -141,10 +138,11 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
             return w > 0 ? min(max(w, 160), 320) : 200
         }()
         let startCollapsed = UserDefaults.standard.bool(forKey: "sidebarCollapsed")
-        sidebarCollapsedState = startCollapsed
+        mainSplit.isSidebarCollapsed = startCollapsed
         deck.setSidebarCollapsed(startCollapsed)
         DispatchQueue.main.async { [weak self] in
-            self?.applyColumnFrames()
+            guard let self else { return }
+            self.mainSplit.layoutColumns(savedSidebarWidth: self.savedSidebarWidth)
         }
         NotificationCenter.default.addObserver(
             self, selector: #selector(splitDidResize(_:)),
@@ -260,29 +258,17 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
 
     /// 自实现侧栏折叠（⌘⌥S / 甲板钮）：宽度 0 ⟷ 记忆宽度；折叠时甲板 leading 让位红绿灯
     @objc func toggleSidebar(_ sender: Any?) {
-        setSidebar(collapsed: !sidebarCollapsedState)
+        setSidebar(collapsed: !mainSplit.isSidebarCollapsed)
     }
 
     /// 确定性折叠/展开（甲板钮/菜单经 toggle 走此；UISelfTest 直接指定目标态）。
-    /// 自管宽度直铺 frame（见 sidebarCollapsedState 注释），子视图永不 isHidden。
+    /// 保持子视图可见，避免 AppKit 的折叠状态导致侧栏无法再次展开。
     func setSidebar(collapsed: Bool) {
-        sidebarCollapsedState = collapsed
+        mainSplit.isSidebarCollapsed = collapsed
         sidebarWrap.isHidden = false
-        applyColumnFrames()
+        mainSplit.layoutColumns(savedSidebarWidth: savedSidebarWidth)
         UserDefaults.standard.set(collapsed, forKey: "sidebarCollapsed")
         deck.setSidebarCollapsed(collapsed)
-    }
-
-    /// 两列 frame 直铺（delegate resize 与折叠切换共用；折叠=宽 0，展开=夹紧后的记忆宽）
-    private func applyColumnFrames() {
-        let divider = mainSplit.dividerThickness
-        let w: CGFloat = sidebarCollapsedState ? 0 : min(max(savedSidebarWidth, 160), 320)
-        sidebarWrap.frame = NSRect(x: 0, y: 0, width: w, height: mainSplit.bounds.height)
-        contentColumn.frame = NSRect(x: w + (w > 0 ? divider : 0), y: 0,
-                                     width: mainSplit.bounds.width - w - (w > 0 ? divider : 0),
-                                     height: mainSplit.bounds.height)
-        mainSplit.needsDisplay = true
-        contentColumn.layoutSubtreeIfNeeded()
     }
 
     private func updateTitle(for url: URL) {
@@ -651,6 +637,28 @@ extension MainWindowController: TopDeckDelegate {
 
 // MARK: - 手工分栏约束（min160/max320，可折叠到 0）
 
+/// 侧栏折叠由窗口自管，保留两个子视图以便展开时恢复原来的宽度和内容（I-22）。
+@MainActor
+final class SidebarSplitView: NSSplitView {
+    var isSidebarCollapsed = false
+
+    override var dividerThickness: CGFloat {
+        isSidebarCollapsed ? 0 : super.dividerThickness
+    }
+
+    func layoutColumns(savedSidebarWidth: CGFloat) {
+        let columns = arrangedSubviews
+        guard columns.count == 2 else { return }
+        let width: CGFloat = isSidebarCollapsed ? 0 : min(max(savedSidebarWidth, 160), 320)
+        let contentX = width + dividerThickness
+        columns[0].frame = NSRect(x: 0, y: 0, width: width, height: bounds.height)
+        columns[1].frame = NSRect(x: contentX, y: 0, width: max(0, bounds.width - contentX), height: bounds.height)
+        // 手动改 frame 后，仅重绘会让 AppKit 的分隔线图层留在原位置。
+        needsLayout = true
+        columns[1].layoutSubtreeIfNeeded()
+    }
+}
+
 extension MainWindowController: @preconcurrency NSSplitViewDelegate {
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat,
                    ofSubviewAt dividerIndex: Int) -> CGFloat { 160 }
@@ -659,11 +667,11 @@ extension MainWindowController: @preconcurrency NSSplitViewDelegate {
                    ofSubviewAt dividerIndex: Int) -> CGFloat { 320 }
 
     func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
-        false   // I-22：折叠自管（sidebarCollapsedState 直铺 frame），禁用 AppKit 私有折叠机制
+        false   // I-22：由 SidebarSplitView 自管折叠，禁用 AppKit 私有折叠机制
     }
 
     func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
-        // 窗口缩放时侧栏保持宽度、内容区吃增量（Finder 语义）；折叠态由自管状态决定
-        applyColumnFrames()
+        // 窗口缩放时侧栏保持宽度，内容区吸收增量。
+        mainSplit.layoutColumns(savedSidebarWidth: savedSidebarWidth)
     }
 }
