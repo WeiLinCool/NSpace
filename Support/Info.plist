@@ -31,6 +31,8 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.item</string>
+				<!-- macOS 定位 EXE 时要求显式声明类型；仅作为查看器，不接管运行。 -->
+				<string>com.microsoft.windows-executable</string>
 			</array>
 		</dict>
 	</array>
