@@ -343,8 +343,6 @@
 "settings.behavior.wsTabLimit" = "Workspace tab limit";
 
 /* M22 version badge + hot update */
-"badge.tooltip" = "NSpace v%@ (build %@)";
-"badge.updateAvailable" = "New version v%@ — click to update";
 "badge.updateAvailableGeneric" = "Update available — click to update";
 "settings.autoCheckUpdates" = "Automatically check for updates on launch";
 "settings.checkForUpdates" = "Check for Updates";

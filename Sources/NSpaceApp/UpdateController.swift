@@ -102,7 +102,7 @@ final class UpdateController {
     /// 广播徽章态到所有主窗甲板。
     private func refreshBadges() {
         for case let wc as MainWindowController in NSApp.windows.compactMap(\.windowController) {
-            wc.deck.versionBadge.setUpdateAvailable(available != nil, latestVersion: available?.version)
+            wc.deck.versionBadge.setUpdateAvailable(available != nil)
         }
     }
 

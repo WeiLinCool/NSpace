@@ -391,15 +391,15 @@ enum UISelfTest {
         record(hasTabBar, "工作区标签条存在于甲板")
         record(wc.workspaceCount == 1, "初始单工作区（\(wc.workspaceCount)）")
 
-        // M22：版本徽章（无更新态）存在于甲板标签条 + 文字为"v{短版本}"（不带 ↑）
         let badge = wc.deck.versionBadge
-        let badgeInTree = viewTree(window.contentView).contains { $0 === badge }
-        record(badgeInTree, "版本徽章存在于甲板标签条")
-        let badgeLabel = viewTree(badge).compactMap { ($0 as? NSTextField)?.stringValue }
-            .first { $0.hasPrefix("v") } ?? ""
-        record(badgeLabel == "v\(AppVersion.shortVersion)" && !badgeLabel.contains("↑"),
-               "版本徽章无更新态文字 v\(AppVersion.shortVersion)（实得「\(badgeLabel)」）")
-        capture(window, "14-version-badge")
+        record(badge.isHidden && badge.frame.width == 0, "无更新时标签条不显示版本号且不占位")
+        badge.setUpdateAvailable(true)
+        wc.deck.layoutSubtreeIfNeeded()
+        record(!badge.isHidden && badge.image != nil && badge.title.isEmpty && badge.frame.width == 24,
+               "有更新时标签条只显示更新图标")
+        badge.setUpdateAvailable(false)
+        wc.deck.layoutSubtreeIfNeeded()
+        capture(window, "14-workspace-tabs")
 
         // M17-4：⌘T 新增 / ⌘W 关闭 增删正确
         wc.newWorkspaceTab(nil)

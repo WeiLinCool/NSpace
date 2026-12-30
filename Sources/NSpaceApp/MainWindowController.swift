@@ -183,8 +183,7 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
         // 导致 Antigravity 等第三方"打开文件位置"只到父目录不选中文件）。pending 机制扛首次异步读目录竞态。
         if let select { grid.activePane.reveal(select) }
         // 新窗口同步当前已知的更新态（更新在别窗被发现后再开的窗口也带"↑"）
-        deck.versionBadge.setUpdateAvailable(UpdateController.shared.available != nil,
-                                             latestVersion: UpdateController.shared.available?.version)
+        deck.versionBadge.setUpdateAvailable(UpdateController.shared.available != nil)
         installKeyMonitor()
     }
 

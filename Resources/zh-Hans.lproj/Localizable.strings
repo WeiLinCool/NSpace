@@ -343,8 +343,6 @@
 "settings.behavior.wsTabLimit" = "工作区标签上限";
 
 /* M22 版本徽章 + 热更新 */
-"badge.tooltip" = "NSpace v%@ (build %@)";
-"badge.updateAvailable" = "有新版 v%@——点击更新";
 "badge.updateAvailableGeneric" = "有可用更新——点击更新";
 "settings.autoCheckUpdates" = "启动时自动检查更新";
 "settings.checkForUpdates" = "检查更新";

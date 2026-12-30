@@ -15,7 +15,7 @@ final class TabBarView: NSView {
     private let stack = NSStackView()
     private let scroll = NSScrollView()
     private let addButton = NSButton()
-    /// 尾部配件槽（甲板工作区标签条用：版本徽章嵌于此，位于"＋"按钮左侧）。
+    /// 尾部配件槽（甲板工作区标签条用：更新按钮嵌于此，位于"＋"按钮左侧）。
     /// 无配件时宽度收缩为 0（低优先 width==0 兜底），有配件时随内容撑开。
     private let accessoryHost = NSView()
 
@@ -37,6 +37,8 @@ final class TabBarView: NSView {
         stack.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 2)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
+        // 标签栏本身已占据标题栏。自动内缩会把 40pt 的可跟踪高度压到 8pt。
+        scroll.automaticallyAdjustsContentInsets = false
         scroll.documentView = stack
         scroll.drawsBackground = false
         scroll.hasHorizontalScroller = false
@@ -66,6 +68,7 @@ final class TabBarView: NSView {
             scroll.trailingAnchor.constraint(equalTo: accessoryHost.leadingAnchor, constant: -2),
             stack.heightAnchor.constraint(equalTo: scroll.heightAnchor),
             accessoryHost.centerYAnchor.constraint(equalTo: centerYAnchor),
+            accessoryHost.heightAnchor.constraint(equalTo: heightAnchor),
             accessoryHost.trailingAnchor.constraint(equalTo: addButton.leadingAnchor, constant: -8),
             addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -136,6 +139,12 @@ final class TabBarView: NSView {
             guard items.indices.contains(active) else { return }
             self.stack.layoutSubtreeIfNeeded()
             self.scroll.contentView.scrollToVisible(items[active].frame)
+            // 重建发生在鼠标静止时，AppKit 不一定向新视图补发 mouseEntered。
+            guard let window = self.window, window.isKeyWindow else { return }
+            let pointer = window.mouseLocationOutsideOfEventStream
+            for item in items {
+                item.setHovered(item.visibleRect.contains(item.convert(pointer, from: nil)))
+            }
         }
     }
 
@@ -193,7 +202,7 @@ final class TabBarView: NSView {
         window.sendEvent(up)
     }
 
-    /// 设置尾部配件（版本徽章）；传 nil 清空。配件填满 accessoryHost，其宽度随配件内容。
+    /// 设置尾部配件（更新按钮）；传 nil 清空。配件填满 accessoryHost，其宽度随配件内容。
     func setTrailingAccessory(_ view: NSView?) {
         accessoryHost.subviews.forEach { $0.removeFromSuperview() }
         guard let view else { return }
@@ -207,7 +216,7 @@ final class TabBarView: NSView {
     }
 }
 
-/// 单个标签（胶囊样式；hover 显示关闭钮；中键关闭）
+/// 可关闭时，当前标签常显关闭钮，其他标签悬停显示。
 @MainActor
 private final class TabItemView: NSView {
     var onSelect: (() -> Void)?
@@ -222,7 +231,7 @@ private final class TabItemView: NSView {
     private let closeButton = NSButton()
     private let isActive: Bool
     private let closable: Bool
-    private var tracking: NSTrackingArea?
+    private var hovered = false
 
     /// 同 TabBarView：标题栏区内必须禁窗口拖拽接管，否则 mouseDown 收不到（I-12）
     override var mouseDownCanMoveWindow: Bool { false }
@@ -236,38 +245,49 @@ private final class TabItemView: NSView {
         self.toolTip = toolTip
         wantsLayer = true
         layer?.cornerRadius = 5
-        refreshLayerAppearance()
 
         label.stringValue = title
         label.font = .systemFont(ofSize: 11)
         label.lineBreakMode = .byTruncatingTail
-        label.textColor = isActive ? .labelColor : .secondaryLabelColor
         label.translatesAutoresizingMaskIntoConstraints = false
 
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L10n.t("tab.close"))
-        closeButton.symbolConfiguration = .init(pointSize: 7, weight: .bold)
-        closeButton.isBordered = false
+        let closeTitle = L10n.t("tab.close")
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: closeTitle)
+        closeButton.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
+        closeButton.imagePosition = .imageOnly
+        closeButton.bezelStyle = .accessoryBarAction
+        // 无边框图像按钮的 NSButtonCell 只命中图标。保留整格命中，悬停时才显示边框。
+        closeButton.isBordered = true
+        closeButton.showsBorderOnlyWhileMouseInside = true
+        closeButton.contentTintColor = .labelColor
+        closeButton.toolTip = closeTitle
         closeButton.target = self
         closeButton.action = #selector(closeTab)
-        closeButton.isHidden = true
         closeButton.translatesAutoresizingMaskIntoConstraints = false
+        refreshLayerAppearance()
 
         addSubview(label)
         addSubview(closeButton)
-        // I-23：文字必须在胶囊正中——对称 12/12 内边距 + 居中对齐；
-        // 关闭钮 hover 时叠加在左内边距区，不参与布局（原先"给关闭钮留位"导致文字偏移）
+        // I-23：两侧等宽，悬停时标题不动。关闭钮独占左侧整高，不能盖住文字。
+        let closeWidth: CGFloat = 24
+        let titleInset = closable ? closeWidth + label.alignmentRectInsets.left : 12
         label.alignment = .center
         NSLayoutConstraint.activate([
-            closeButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            closeButton.leadingAnchor.constraint(equalTo: leadingAnchor),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 12),
-            closeButton.heightAnchor.constraint(equalToConstant: 16),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            closeButton.widthAnchor.constraint(equalToConstant: closeWidth),
+            closeButton.heightAnchor.constraint(equalTo: heightAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: titleInset),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -titleInset),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            widthAnchor.constraint(lessThanOrEqualToConstant: 160),
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: 136),  // 保留原来的标题可用宽度
             heightAnchor.constraint(equalToConstant: height),
         ])
+        if closable && !isActive {
+            addTrackingArea(NSTrackingArea(rect: .zero,
+                                            options: [.mouseEnteredAndExited, .inVisibleRect, .activeInKeyWindow],
+                                            owner: self, userInfo: nil))
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -276,10 +296,14 @@ private final class TabItemView: NSView {
     }
 
     private func refreshLayerAppearance() {
+        closeButton.isHidden = !closable || (!isActive && !hovered)
+        label.textColor = isActive || hovered ? .labelColor : .secondaryLabelColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = isActive
-                ? Theme.accent.withAlphaComponent(0.18).cgColor
-                : NSColor.clear.cgColor
+            if isActive {
+                layer?.backgroundColor = Theme.accent.withAlphaComponent(0.18).cgColor
+            } else {
+                layer?.backgroundColor = hovered ? NSColor.labelColor.withAlphaComponent(0.06).cgColor : nil
+            }
         }
     }
 
@@ -311,22 +335,14 @@ private final class TabItemView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("代码构建 UI，无 xib") }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
+    func setHovered(_ value: Bool) {
+        guard closable, !isActive, hovered != value else { return }
+        hovered = value
+        refreshLayerAppearance()
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        if closable { closeButton.isHidden = false }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        closeButton.isHidden = true
-    }
+    override func mouseEntered(with event: NSEvent) { setHovered(true) }
+    override func mouseExited(with event: NSEvent) { setHovered(false) }
 
     /// 从别的 App 点过来的**第一下**就要切换（Safari 标签同款）。默认 false 时第一下只激活窗口、
     /// 不派发 mouseDown——用户在别的 App 里看完东西回来点标签，"点了没反应"、再点一下才动。

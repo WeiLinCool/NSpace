@@ -44,18 +44,18 @@ spacing:
   lg: "16px"
   xl: "20px"
   row: "24px"       # 地址栏/状态栏/侧栏行
-  tab-row: "28px"   # 工作区标签条 / 红绿灯行
+  tab-row: "40px"   # 工作区标签条
   toolbar-row: "36px"  # 图标工具条
 components:
   workspace-tab-active:
     backgroundColor: "{colors.accent}"   # @ 18% alpha（见 Colors 强调色阶梯）
     textColor: "{colors.ink-primary}"
     rounded: "{rounded.tab}"
-    height: "20px"
+    height: "28px"
   workspace-tab-inactive:
     textColor: "{colors.ink-secondary}"
     rounded: "{rounded.tab}"
-    height: "20px"
+    height: "28px"
   icon-button:
     textColor: "{colors.ink-secondary}"  # contentTintColor；SF Symbol pointSize 13 / .regular
     size: "24px"
@@ -146,7 +146,7 @@ NSpace 是一台原生 macOS 专业文件工具，视觉标准 = **Finder 的材
 
 ```
 ┌───────────────┬────────────────────────────────────────────────┐
-│ ●●●      (28) │ [工作区1][工作区2]                    [＋] (28) │ 工作区标签条
+│ ●●●      (28) │ [工作区1][工作区2]                    [＋] (40) │ 工作区标签条
 │───────────────│──────────────────发丝线─────────────────────────│
 │   暂存架      │ [◫] │ [◀ ▶ ⌃] │ [⊞ ≡ ▥] ——留白—— [⤴ ⌘ ⇅ 🗑] │ [▭▯▯▤⊞] (36) │ 图标工具条
 │   (148)       │──────────────────发丝线─────────────────────────│
@@ -160,7 +160,7 @@ NSpace 是一台原生 macOS 专业文件工具，视觉标准 = **Finder 的材
 ```
 
 - **左列（全高侧栏）**：`NSVisualEffectView(.sidebar)`，顶部让出 36pt（红绿灯行 + 顶距，`stashView.top = 36`）→ 暂存架专区 148pt（恒高，空/满不跳变）→ 发丝分隔 → 书签/iCloud/位置的 source-list outline（行高 `.small`，QSpace 式紧凑）。宽度经手写 `NSSplitView` 管理（min 160 / max 320 / 可折叠）。
-- **右列（内容列）**：顶部自绘甲板 `TopDeckView` = `NSVisualEffectView(.titlebar)` 内**两行**——工作区标签条 28pt + 发丝线 + 图标工具条 36pt + 发丝线；甲板下是窗格矩阵（`PaneGridController`），最底状态栏。**弃用 `NSToolbar`** 整条顶栏自绘（M17 决策）。
+- **右列（内容列）**：顶部自绘甲板 `TopDeckView` = `NSVisualEffectView(.titlebar)` 内**两行**——工作区标签条 40pt + 发丝线 + 图标工具条 36pt + 发丝线；甲板下是窗格矩阵（`PaneGridController`），最底状态栏。**弃用 `NSToolbar`** 整条顶栏自绘（M17 决策）。
 - **每窗格自带地址栏**：窗格 = 地址栏 24pt（面包屑⟷路径编辑）+ 发丝分隔 + 内容视图 + 底部状态栏 24pt。标签只有一层，在甲板上（工作区标签条）。
 - **窗口结构**：无标题栏（`titleVisibility=.hidden`、`titlebarAppearsTransparent`、`.fullSizeContentView`、`toolbar=nil`）；红绿灯保持系统默认位置（左列顶部行内）。**侧栏折叠时**标签行 leading 让位 80pt 给红绿灯（`trafficLightInset`，仅折叠态）。甲板空白处 `performDrag` 拖窗、双击按系统 `AppleActionOnDoubleClick` 缩放。
 
@@ -210,7 +210,7 @@ NSpace 是一台原生 macOS 专业文件工具，视觉标准 = **Finder 的材
 
 ### 图标语汇（SF Symbols）
 - **只用官方原版 SF Symbols**：实现仅允许 `NSImage(systemSymbolName:)`（经 `NSImage.officialSymbol(_:fallback:accessibility:)`），**严禁自绘 path、严禁 emoji/文字充当图标**。系统无此符号时用括号内回退。
-- 甲板图标 `pointSize 13 / .regular`；暂存浮条 `12 / .medium`；侧栏推出 `10`；计数箭头 `8`；标签关闭 `7`。
+- 甲板图标 `pointSize 13 / .regular`；暂存浮条 `12 / .medium`；侧栏推出 `10`；计数箭头 `8`；标签关闭 `12 / .semibold`。
 - **定稿符号表（M17 §6.1，权威）：**
 
 | 动作 | 官方符号（回退） |
@@ -233,8 +233,8 @@ NSpace 是一台原生 macOS 专业文件工具，视觉标准 = **Finder 的材
 - **动作校验（FG-1，无假按钮）**：AirDrop/废纸篓需有选中才 enabled；终端/任务恒可用。响应链动作 `target=nil` 上抛活动窗格。
 
 ### 工作区标签（`TabBarView` / `TabItemView`）
-- **胶囊**：圆角 5px，高 20pt，最大宽 160pt。**活动** = `Theme.accent @ 18%` 底 + `labelColor` 文字；**非活动** = 透明底 + `secondaryLabelColor`。字号 11。
-- **hover-reveal 关闭钮**（`xmark`，SF7）：常态隐藏，鼠标进入才显示（仅当可关闭 `titles.count > 1`）；中键直接关闭。
+- **胶囊**宽度随标题伸缩，高 28pt，圆角 5px。11pt 标题居中，最多显示 136pt，超出时尾部省略。活动标签用 `Theme.accent @ 18%` 底和 `labelColor` 文字。非活动标签平时用透明底和 `secondaryLabelColor`，悬停时用 `labelColor @ 6%` 底和 `labelColor` 文字。
+- **关闭按钮**使用 `xmark`（SF 12pt，semibold）。多标签时两侧等宽留白，当前标签始终在左侧显示关闭按钮，其他标签悬停时显示。整个 24 × 28pt 区域均可点击。移入按钮再显示系统边框，标题保持原位。中键仍可直接关闭，单标签不显示关闭按钮。
 - 甲板内复用时 `useTransparentBackground()` 透出 `.titlebar` 材质；末端 `＋` 新建。
 
 ### 计数药丸（暂存架，`count-pill`）
