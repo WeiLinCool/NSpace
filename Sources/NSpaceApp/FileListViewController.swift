@@ -3,6 +3,7 @@ import QuickLookUI
 import UniformTypeIdentifiers
 import NSpaceContracts
 import ArchiveEngine
+import ColorRulesEngine
 import FolderSize
 import IconThumb
 
@@ -49,8 +50,10 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
     /// 严禁在别处散落 index 算术：所有「行号→item」「item→行号」换算一律走本数组的 helper。
     private enum ListRow {
         case group(key: String, title: String, count: Int)
-        case item(Int)   // 下标指向 model.items
+        case item(Int)   // 下标指向 displayedItems
     }
+    // 重命名会推迟重载。保留建立行映射时的数组，避免旧行号索引新目录快照。
+    private var displayedItems: [FileItem] = []
     private var listRows: [ListRow] = []
     /// 已折叠组键集合（重组时据此决定是否铺开组内项）
     // 折叠已取消（用户要求：分组头印在背景条上，不是可伸缩控件）。
@@ -168,6 +171,9 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         NotificationCenter.default.addObserver(
             self, selector: #selector(groupingChanged(_:)),
             name: .nspaceGroupingChanged, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(colorRulesChanged(_:)),
+            name: ColorRulesBridge.didChange, object: nil)
 
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
@@ -307,6 +313,14 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         emptyLabel.isHidden = false
     }
 
+    @objc private func colorRulesChanged(_ notification: Notification) {
+        refreshColors(ColorRulesBridge.shared.snapshot)
+    }
+
+    func refreshColors(_ rules: ColorRuleSet?) {
+        FileColorMark.refresh(in: tableView, rules: rules, itemAt: item(atRow:))
+    }
+
     /// 仅重绘（剪切灰显变化时由协调器调用）
     /// 仅重绘（剪切灰显变化）。
     /// **不能用 reloadData()**：它会把选中清空，而"重绘"语义里行没变、选中就不该变
@@ -329,13 +343,14 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
     /// 依当前 model.items（reader 已按 sort 排序）重建展示行序列。
     /// 组顺序 = 组在已排序项中的首次出现顺序（排序方向天然决定组顺序）；组内保持项的相对顺序。
     private func rebuildListRows() {
+        displayedItems = model.items
         listRows.removeAll(keepingCapacity: true)
         guard groupingActive else {
-            for i in model.items.indices { listRows.append(.item(i)) }
+            for i in displayedItems.indices { listRows.append(.item(i)) }
             filterPill.isHidden = true
             return
         }
-        let groups = FileGrouping.buckets(model.items, key: model.sort.key, ascending: model.sort.ascending)
+        let groups = FileGrouping.buckets(displayedItems, key: model.sort.key, ascending: model.sort.ascending)
         var titles: [String: String] = [:]
         for g in groups { titles[g.key] = g.title }
         // 过滤态失效自愈：被过滤组已不存在（换目录/排序键）→ 清过滤
@@ -356,7 +371,7 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         }
     }
 
-    /// 行号 → model.items 下标（组头行/越界 → nil）
+    /// 行号 → 展示快照下标（组头行/越界 → nil）
     func itemIndex(forRow row: Int) -> Int? {
         guard listRows.indices.contains(row) else { return nil }
         if case .item(let i) = listRows[row] { return i }
@@ -365,11 +380,11 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
 
     /// 行号 → FileItem（组头行/越界 → nil）
     func item(atRow row: Int) -> FileItem? {
-        guard let i = itemIndex(forRow: row), model.items.indices.contains(i) else { return nil }
-        return model.items[i]
+        guard let i = itemIndex(forRow: row), displayedItems.indices.contains(i) else { return nil }
+        return displayedItems[i]
     }
 
-    /// model.items 下标 → 行号（项在折叠组内 → nil）
+    /// 展示快照下标 → 行号（项在过滤组内 → nil）
     func row(forItemIndex idx: Int) -> Int? {
         for (r, lr) in listRows.enumerated() {
             if case .item(let i) = lr, i == idx { return r }
@@ -379,6 +394,10 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
 
     /// URL → 行号（未载入/在折叠组内 → nil）
     func row(forURL url: URL) -> Int? {
+        // 编辑期间异步到货的缩略图、大小也只能回填到原文件。
+        if renameCoordinator.isEditing {
+            return displayedItems.firstIndex { $0.url == url }.flatMap(row(forItemIndex:))
+        }
         // 标准化路径比较 + 大小写兜底，判据统一在 model.itemIndex(forURL:)（I-39/I-55）
         guard let idx = model.itemIndex(forURL: url) else { return nil }
         return row(forItemIndex: idx)
@@ -440,7 +459,7 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
 
     /// 对当前可见行发起缺失的装饰请求；不再可见的在飞请求全部取消
     func refreshVisibleDecorations() {
-        guard view.window != nil, !model.items.isEmpty else { return }
+        guard view.window != nil, !displayedItems.isEmpty else { return }
         let range = tableView.rows(in: tableView.visibleRect)
         var wantedSizes = Set<URL>()
         var wantedThumbs = Set<URL>()
@@ -524,7 +543,7 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
     func select(urls: [URL]) {
         let wanted = Set(urls.map { $0.standardizedFileURL.path })
         var indexes = IndexSet()
-        for (i, item) in model.items.enumerated()
+        for (i, item) in displayedItems.enumerated()
         where wanted.contains(item.url.standardizedFileURL.path) {
             if let r = row(forItemIndex: i) { indexes.insert(r) }
         }
@@ -618,7 +637,8 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         if isGroupRow(row), case .group(let key, _, _) = listRows[row] {
             return buildGroupMenu(key: key)
         }
-        return FileContextMenuBuilder.menu(selection: selectedItems, directory: currentDirectory, target: self)
+        let menu = FileContextMenuBuilder.menu(selection: selectedItems, directory: currentDirectory, target: self)
+        return trackFileMenuFocus(menu)
     }
 
     /// 组头右键菜单（FG-3：仅显示此组 / 显示全部组）
@@ -657,6 +677,10 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         tableView.scrollRowToVisible(row)
         guard let cell = tableView.view(atColumn: nameCol, row: row, makeIfNecessary: true) as? NameCellView
         else { return }
+        guard let commit = InlineRenameCoordinator.prepareCommit(for: item, using: coordinator, onFailure: { [weak self] in
+            guard let self else { return }
+            self.flashRenameError(row: self.row(forURL: item.url) ?? row)
+        }) else { return }
         cell.beginRename(
             for: item,
             using: renameCoordinator,
@@ -664,9 +688,7 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
             prepareVisibleFrame: { [weak self] in
                 self?.tableView.scrollRowToVisible(row)
             },
-            onCommit: { [weak self] newName in
-                await self?.submitRenameAndAwaitURL(item, newName: newName, fallbackRow: row)
-            },
+            onCommit: commit,
             onFinish: { [weak self] renamedURL, restoreFocus in
                 guard let self else { return }
                 if let renamedURL {
@@ -690,24 +712,6 @@ final class FileListViewController: NSViewController, FilePaneContent, FilePaneE
         guard let row = row(forURL: nextURL) else { return }
         tableView.selectRowIndexes([row], byExtendingSelection: false)
         beginRename(row: row)
-    }
-
-    private func submitRenameAndAwaitURL(_ item: FileItem, newName: String, fallbackRow: Int) async -> URL? {
-        guard let coordinator else { return nil }
-        return await withCheckedContinuation { continuation in
-            coordinator.rename(item.url, to: newName) { [weak self] ok in
-                if !ok {
-                    if let r = self?.row(forURL: item.url)
-                        ?? (fallbackRow < (self?.tableView.numberOfRows ?? 0) ? fallbackRow : nil) {
-                        self?.flashRenameError(row: r)
-                    }
-                    continuation.resume(returning: nil)
-                } else {
-                    let renamed = item.url.deletingLastPathComponent().appendingPathComponent(newName)
-                    continuation.resume(returning: renamed)
-                }
-            }
-        }
     }
 
     /// FG-6 就地错误：beep + 行上红字 2s，不跳页不白屏
@@ -907,6 +911,7 @@ extension FileListViewController: NSTableViewDataSource, NSTableViewDelegate {
             // 快路径先出类型图标；已到货的内容缩略图直接用（升级路径见 requestThumbnail）
             cell.configure(icon: thumbOverlay[item.url] ?? Formatters.icon(for: item),
                            name: item.name, dimmed: item.isHidden || cut)
+            FileColorMark.apply(item, to: cell)
             return cell
         }
 
@@ -1184,8 +1189,8 @@ extension FileListViewController {
         let wanted = Set(urls.map(\.standardizedFileURL.path))
         var idx = IndexSet()
         for (r, lr) in listRows.enumerated() {
-            guard case .item(let i) = lr, model.items.indices.contains(i) else { continue }
-            if wanted.contains(model.items[i].url.standardizedFileURL.path) { idx.insert(r) }
+            guard case .item(let i) = lr, displayedItems.indices.contains(i) else { continue }
+            if wanted.contains(displayedItems[i].url.standardizedFileURL.path) { idx.insert(r) }
         }
         tableView.selectRowIndexes(idx, byExtendingSelection: false)
     }

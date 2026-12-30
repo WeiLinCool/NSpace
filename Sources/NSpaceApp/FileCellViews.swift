@@ -4,7 +4,7 @@ import NSpaceContracts
 /// 上报用户交互的表视图（窗格焦点协调：点击即请求激活所属窗格）。
 /// 另承载右键菜单构造钩子与 Return 键（触发行内重命名）。
 @MainActor
-final class FocusReportingTableView: NSTableView {
+final class FocusReportingTableView: NSTableView, SingleClickRenameView {
     var onInteract: (() -> Void)?
     /// 右键菜单提供者：入参为点击行（-1 表示空白区，走目录级菜单）
     var menuProvider: ((Int) -> NSMenu?)?
@@ -48,7 +48,7 @@ final class FocusReportingTableView: NSTableView {
     /// `onSingleClickRename` 由 FileListViewController 接到 beginRename(row:)。
     var onSingleClickRename: ((Int) -> Void)?
     /// 待触发的重命名（等一个双击间隔；双击到来即作废）
-    private var pendingRenameToken = 0
+    let pendingRename = PendingClickRename()
 
     /// 单击重命名的决策谓词（由 InlineRenameCoordinator 统一实现，保留原签名供 UISelfTest 回归验证）
     static func shouldScheduleRename(clickedRow: Int, modifiers: NSEvent.ModifierFlags,
@@ -68,7 +68,7 @@ final class FocusReportingTableView: NSTableView {
     }
 
     /// 取消待触发的重命名（双击、导航、键盘操作都要作废它）
-    func cancelPendingRename() { pendingRenameToken += 1 }
+    func cancelPendingRename() { pendingRename.cancel() }
 
     /// I-43 决策谓词（纯函数，可确定性单测）：是否需要在 super.mouseDown 后抢先把选中收敛为单选。
     /// 仅「无修饰键 + 单击(非双击) + 当前多选 + 点在已选中行」时为真——此即 AppKit 会等双击间隔的场景。
@@ -82,6 +82,7 @@ final class FocusReportingTableView: NSTableView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        cancelPendingRename()
         let wasPaneActive = isPaneActiveProvider?() ?? true
         onInteract?()
         let point = convert(event.locationInWindow, from: nil)
@@ -101,8 +102,6 @@ final class FocusReportingTableView: NSTableView {
             }
             return
         }
-
-        if event.clickCount >= 2 { cancelPendingRename() }
 
         let inNameCol = tableColumns.count <= 1
             ? (col == 0)
@@ -124,26 +123,22 @@ final class FocusReportingTableView: NSTableView {
 
         super.mouseDown(with: event)
 
-        if willScheduleRename, !dragInitiated, let fire = onSingleClickRename {
-            pendingRenameToken += 1
-            let token = pendingRenameToken
-            let delay = NSEvent.doubleClickInterval
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.pendingRenameToken == token, !self.dragInitiated else { return }
-                let resolvedRow: Int?
-                if let targetURL, let resolver = self.rowForURLProvider {
-                    resolvedRow = resolver(targetURL)
-                } else {
-                    resolvedRow = row
-                }
-                guard let finalRow = resolvedRow,
-                      finalRow >= 0,
-                      self.selectedRowIndexes.count == 1,
-                      self.selectedRowIndexes.contains(finalRow),
-                      self.isGroupRowProvider?(finalRow) != true else { return }
-                fire(finalRow)
-            }
+        if let targetURL, onSingleClickRename != nil {
+            pendingRename.schedule(targetURL, in: self)
         }
+    }
+
+    func renameIfStillSelected(_ url: URL) {
+        guard let row = rowForURLProvider?(url), selectedRowIndexes.count == 1,
+              selectedRowIndexes.contains(row), isGroupRowProvider?(row) != true,
+              itemURLProvider?(row) == url else { return }
+        onSingleClickRename?(row)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        cancelPendingRename()
+        return true
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -158,6 +153,7 @@ final class FocusReportingTableView: NSTableView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        cancelPendingRename()
         onInteract?()
         let point = convert(event.locationInWindow, from: nil)
         let row = self.row(at: point)

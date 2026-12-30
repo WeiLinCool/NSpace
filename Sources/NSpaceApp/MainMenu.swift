@@ -48,6 +48,9 @@ enum MainMenu {
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: L10n.t("menu.open"),
                          action: #selector(FileListViewController.openSelected(_:)), keyEquivalent: "o")
+        let browse = fileMenu.addItem(withTitle: L10n.t("menu.browseArchive"),
+                                      action: #selector(MainWindowController.browseArchive(_:)), keyEquivalent: "")
+        KeyBindings.apply("browseArchive", to: browse)
         let qlItem = fileMenu.addItem(withTitle: L10n.t("menu.quickLook"),
                          action: #selector(FileListViewController.toggleQuickLook(_:)), keyEquivalent: "")
         KeyBindings.apply("quickLook", to: qlItem)
@@ -76,6 +79,9 @@ enum MainMenu {
         let f6 = fileMenu.addItem(withTitle: L10n.t("menu.moveToOtherPane"),
                                   action: #selector(FileListViewController.moveToOtherPane(_:)), keyEquivalent: "")
         KeyBindings.apply("moveToOtherPane", to: f6)
+        let sync = fileMenu.addItem(withTitle: L10n.t("menu.folderSync"),
+                                    action: #selector(MainWindowController.showFolderSync(_:)), keyEquivalent: "")
+        KeyBindings.apply("folderSync", to: sync)
         fileMenu.addItem(.separator())
         // ⌘W 分层关闭（I-21）：路由到 AppDelegate.closeTopmost——浮层优先，主窗才关工作区标签
         let closeTabItem = fileMenu.addItem(withTitle: L10n.t("menu.closeWorkspace"), action: #selector(AppDelegate.closeTopmost(_:)), keyEquivalent: "")
@@ -147,6 +153,10 @@ enum MainMenu {
                                            action: #selector(MainWindowController.toggleSidebar(_:)),
                                            keyEquivalent: "")
         KeyBindings.apply("toggleSidebar", to: sidebarItem)
+        let desktop = viewMenu.addItem(withTitle: L10n.t("desktop.toggle"),
+                                       action: #selector(DesktopController.toggleDesktop(_:)), keyEquivalent: "")
+        desktop.target = (NSApp.delegate as? AppDelegate)?.desktopController
+        KeyBindings.apply("toggleDesktop", to: desktop)
         viewMenu.addItem(.separator())
         let hiddenItem = viewMenu.addItem(withTitle: L10n.t("menu.toggleHidden"),
                                           action: #selector(FileListViewController.toggleHiddenFiles(_:)),
@@ -187,6 +197,9 @@ enum MainMenu {
         let pathItem = goMenu.addItem(withTitle: L10n.t("menu.goToPath"),
                        action: #selector(PaneViewController.editPath(_:)), keyEquivalent: "")
         KeyBindings.apply("goToPath", to: pathItem)
+        let remote = goMenu.addItem(withTitle: L10n.t("menu.remoteLocations"),
+                                    action: #selector(AppDelegate.showRemoteLocations(_:)), keyEquivalent: "")
+        KeyBindings.apply("remoteLocations", to: remote)
         goMenu.addItem(.separator())
         // 聚焦搜索：默认 ⌘F 当前文件夹 / ⇧⌘F 全局（可在设置改键）
         let hereSearch = goMenu.addItem(withTitle: L10n.t("menu.searchHere"),
@@ -196,6 +209,9 @@ enum MainMenu {
                                           action: #selector(MainWindowController.showSearchGlobal(_:)),
                                           keyEquivalent: "")
         KeyBindings.apply("searchGlobal", to: globalSearch)
+        let launch = goMenu.addItem(withTitle: L10n.t("menu.quickLaunch"),
+                                    action: #selector(MainWindowController.showQuickLaunch(_:)), keyEquivalent: "")
+        KeyBindings.apply("quickLaunch", to: launch)
 
         // 窗口
         let windowItem = main.addItem(withTitle: L10n.t("menu.window"), action: nil, keyEquivalent: "")

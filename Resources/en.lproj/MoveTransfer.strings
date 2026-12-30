@@ -1,0 +1,4 @@
+"transfer.moveResult" = "Moved %ld · Skipped %ld · Failed %ld";
+"transfer.copyResult" = "Copied %ld · Skipped %ld · Failed %ld";
+"transfer.moveChanged" = "The item changed or the destination is occupied. Nothing was overwritten.";
+"transfer.moveIncomplete" = "Moved %ld of %ld. Check the remaining items.";

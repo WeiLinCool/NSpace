@@ -6,7 +6,7 @@ import NSpaceContracts
 @Suite struct BatchRenameTests {
     static func tempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nspace-br-\(UUID().uuidString)")
+            .appendingPathComponent("nspace-uitest-br-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
@@ -16,7 +16,7 @@ import NSpaceContracts
     }
 
     @Test func plannerPreviewCoversAllRulesAndCollisionDetection() {
-        let dir = URL(fileURLWithPath: "/tmp/br-mock")
+        let dir = URL.temporaryDirectory.appendingPathComponent("nspace-uitest-br-mock-\(UUID())")
         let files = [dir.appendingPathComponent("alpha.txt"), dir.appendingPathComponent("beta.TXT")]
 
         let numbered = BatchRenamePlanner.preview(

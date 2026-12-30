@@ -2,7 +2,7 @@ import Foundation
 import NSpaceContracts
 
 // 私有关注点：Process 物理驱动 —— 启动系统工具、捕获 stderr、协作式取消（terminate）。
-// Process.run()/waitUntilExit() 阻塞，故用 terminationHandler + CheckedContinuation 非阻塞化，
+// 子进程退出使用 terminationHandler，另用独立队列持续排空诊断管道，
 // 不占用 Swift 并发协作线程池（同 Transfer 的 ioQueue 精神）。
 
 struct ProcessResult {
@@ -16,7 +16,7 @@ extension ArchiveEngineNode {
     /// - stdoutTo: 若提供，子进程 stdout 写入该文件句柄（gunzip -c 重定向解压产物用）。
     /// 返回退出码与 stderr 文本；启动失败（工具缺失/无权限）抛 external。
     func runTool(_ toolPath: String, _ arguments: [String], cwd: URL? = nil,
-                 stdoutTo: FileHandle? = nil) async throws -> ProcessResult {
+                 stdoutTo: FileHandle? = nil, stdinFrom: FileHandle? = nil) async throws -> ProcessResult {
         guard FileManager.default.isExecutableFile(atPath: toolPath) else {
             throw ArchiveError(.external, "系统工具缺失: \(toolPath)", path: toolPath)
         }
@@ -27,64 +27,39 @@ extension ArchiveEngineNode {
         let errPipe = Pipe()
         process.standardError = errPipe
         process.standardOutput = stdoutTo ?? FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = stdinFrom ?? FileHandle.nullDevice
 
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<ProcessResult, any Error>) in
-                process.terminationHandler = { proc in
-                    let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-                    let text = String(decoding: errData, as: UTF8.self)
-                    cont.resume(returning: ProcessResult(status: proc.terminationStatus, stderr: text))
-                }
+            async let stderr = Self.drain(errPipe.fileHandleForReading)
+            let status = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int32, any Error>) in
+                process.terminationHandler = { cont.resume(returning: $0.terminationStatus) }
+                defer { try? errPipe.fileHandleForWriting.close() }
                 do {
                     try process.run()
+                    if Task.isCancelled, process.isRunning { process.terminate() }
                 } catch {
                     process.terminationHandler = nil
                     cont.resume(throwing: ArchiveError(.external,
                         "无法启动工具 \(toolPath): \(error.localizedDescription)", path: toolPath))
                 }
             }
+            return await ProcessResult(status: status, stderr: stderr)
         } onCancel: {
-            // 协作式取消：SIGTERM 子进程；terminationHandler 仍会触发让 continuation 落地，
-            // 调用方随后查 Task.isCancelled → 清理半成品并抛 CancellationError。
             if process.isRunning { process.terminate() }
         }
     }
 
-    /// 运行并把工具 stdout 收集为文本（列出归档条目用：unzip -Z1 / tar -tf）
-    func runToolCapturingStdout(_ toolPath: String, _ arguments: [String]) async throws -> (result: ProcessResult, stdout: String) {
-        guard FileManager.default.isExecutableFile(atPath: toolPath) else {
-            throw ArchiveError(.external, "系统工具缺失: \(toolPath)", path: toolPath)
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: toolPath)
-        process.arguments = arguments
-        let outPipe = Pipe(); let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
-
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(ProcessResult, String), any Error>) in
-                process.terminationHandler = { proc in
-                    let outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-                    let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-                    let outText = String(decoding: outData, as: UTF8.self)
-                    let errText = String(decoding: errData, as: UTF8.self)
-                    cont.resume(returning: (ProcessResult(status: proc.terminationStatus, stderr: errText), outText))
+    /// 运行中持续排空，防止大量诊断填满管道阻塞退出。只保存摘要所需前缀。
+    private static func drain(_ input: FileHandle) async -> String {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var data = Data()
+                while let block = try? input.read(upToCount: 8192), !block.isEmpty {
+                    data.append(block.prefix(8192 - data.count))
                 }
-                do {
-                    try process.run()
-                } catch {
-                    process.terminationHandler = nil
-                    cont.resume(throwing: ArchiveError(.external,
-                        "无法启动工具 \(toolPath): \(error.localizedDescription)", path: toolPath))
-                }
+                continuation.resume(returning: String(decoding: data, as: UTF8.self))
             }
-        } onCancel: {
-            if process.isRunning { process.terminate() }
         }
     }
 

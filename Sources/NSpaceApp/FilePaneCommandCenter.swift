@@ -4,7 +4,61 @@ import NSpaceContracts
 import QuickLookUI
 
 extension FileItem {
-    var isArchive: Bool { ArchiveEngineNode.isSupportedArchive(url) }
+    var isArchive: Bool {
+        ArchiveEngineNode.isSupportedArchive(url) && ArchiveSource(item: self) != nil
+    }
+}
+
+/// 右键、目标面板和内核提交之间可能隔了多次目录刷新。URL 相同并不代表仍是原件。
+struct ArchiveSource: Equatable, Sendable {
+    let url: URL
+    private let device: dev_t
+    private let inode: ino_t
+    private let size: off_t
+    private let modified: (Int, Int)
+    private let changed: (Int, Int)
+    private let directory: Bool
+
+    init?(item: FileItem) {
+        guard !item.isDirectory, !item.isPackage, !item.isSymlink else { return nil }
+        self.init(item.url)
+        if let expected = item.size, expected != size { return nil }
+        if let expected = item.modified {
+            let seconds = Double(modified.0) + Double(modified.1) / 1e9
+            guard abs(expected.timeIntervalSince1970 - seconds) < 0.000_001 else { return nil }
+        }
+    }
+
+    init?(_ url: URL, allowDirectory: Bool = false) {
+        guard url.isFileURL, url.host?.isEmpty != false, !url.path.utf8.contains(0),
+              !TrashLocation.isInsideTrash(url) else { return nil }
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        directory = info.st_mode & S_IFMT == S_IFDIR
+        guard info.st_mode & S_IFMT == S_IFREG || (allowDirectory && directory) else { return nil }
+        self.url = url
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modified = (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+        changed = (info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url && lhs.device == rhs.device && lhs.inode == rhs.inode
+            && lhs.size == rhs.size && lhs.modified == rhs.modified && lhs.changed == rhs.changed
+            && lhs.directory == rhs.directory
+    }
+
+    var isCurrent: Bool { ArchiveSource(url, allowDirectory: directory) == self }
+    var canExtract: Bool { !directory && ArchiveEngineNode.isSupportedArchive(url) && isCurrent }
+
+    static func archives(in selection: [FileItem]) -> [Self] {
+        selection.compactMap { item in
+            guard ArchiveEngineNode.isSupportedArchive(item.url) else { return nil }
+            return Self(item: item)
+        }
+    }
 }
 
 /// 终端与外部打开统一入口（MIT 独立公理：三视图与上下文菜单共享 Preferences.terminalChoice）
@@ -151,7 +205,6 @@ enum FileViewActions {
         let items = pane.selectedItems
         let hasSelection = !items.isEmpty
         let inTrash = TrashLocation.isInsideTrash(pane.currentDirectory)
-        let selectedArchives = items.filter(\.isArchive)
 
         switch menuItem.action {
         case #selector(FileListViewController.copyPath(_:)),
@@ -182,7 +235,7 @@ enum FileViewActions {
             return hasSelection && (NSSharingService(named: .sendViaAirDrop)?.canPerform(withItems: pane.selectedURLs) ?? false)
         case #selector(FileListViewController.extractItems(_:)),
              #selector(FileListViewController.extractItemsTo(_:)):
-            return !inTrash && !selectedArchives.isEmpty
+            return !inTrash && items.contains(where: \.isArchive)
         case #selector(FileListViewController.renameSelected(_:)):
             return items.count == 1 && !inTrash
         case #selector(FileListViewController.pasteItems(_:)),
@@ -282,24 +335,30 @@ enum FileViewActions {
         pane.coordinator?.compress(pane.selectedURLs)
     }
 
-    static func extractItems(pane: any FilePaneContent) {
-        let archives = pane.selectedItems.filter(\.isArchive).map(\.url)
+    static func extractItems(pane: any FilePaneContent, sources: [ArchiveSource]? = nil) {
+        let archives = sources ?? ArchiveSource.archives(in: pane.selectedItems)
         guard !archives.isEmpty, !TrashLocation.isInsideTrash(pane.currentDirectory) else { return }
-        pane.coordinator?.extract(archives, into: nil)
+        pane.coordinator?.extract(archives: archives, into: nil)
     }
 
-    static func extractItemsTo(pane: any FilePaneContent) {
-        let archives = pane.selectedItems.filter(\.isArchive).map(\.url)
-        guard !archives.isEmpty, !TrashLocation.isInsideTrash(pane.currentDirectory) else { return }
+    static func extractItemsTo(pane: any FilePaneContent, sources: [ArchiveSource]? = nil) {
+        let archives = sources ?? ArchiveSource.archives(in: pane.selectedItems)
+        guard !archives.isEmpty, archives.allSatisfy(\.canExtract),
+              !TrashLocation.isInsideTrash(pane.currentDirectory) else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.prompt = L10n.t("menu.extractTo.prompt")
         panel.directoryURL = pane.currentDirectory
+        let selection = Set(pane.selectedURLs)
         let run: (NSApplication.ModalResponse) -> Void = { resp in
             guard resp == .OK, let dir = panel.url else { return }
-            pane.coordinator?.extract(archives, into: dir)
+            guard Set(pane.selectedURLs) == selection else {
+                Toast.show(L10n.t("archive.sourceChanged"), in: pane.viewIfLoaded?.window)
+                return
+            }
+            pane.coordinator?.extract(archives: archives, into: dir)
         }
         if let win = pane.view.window {
             panel.beginSheetModal(for: win, completionHandler: run)

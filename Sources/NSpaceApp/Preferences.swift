@@ -6,6 +6,17 @@ import Foundation
 enum Preferences {
     private static let d = UserDefaults.standard
 
+    /// 桌面小窗默认关闭，不修改 Finder 或系统桌面设置。
+    static var desktopEnabled: Bool {
+        get { d.bool(forKey: "desktopEnabled") }
+        set { d.set(newValue, forKey: "desktopEnabled") }
+    }
+
+    static var quickLaunchItems: [[String: String]] {
+        get { d.array(forKey: "quickLaunchItems") as? [[String: String]] ?? [] }
+        set { d.set(newValue, forKey: "quickLaunchItems") }
+    }
+
     /// 新窗口/新工作区标签的默认布局（用户点名：单栏还是双栏要可配）
     static var defaultLayoutRaw: Int {
         get { d.object(forKey: "defaultLayout") as? Int ?? 1 }  // 1 = 单窗格

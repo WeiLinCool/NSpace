@@ -3,7 +3,10 @@ import NSpaceContracts
 
 // Transfer 胶囊唯一对外契约面（Axiom 3）：
 // Composite Node —— 复制 / 移动 / 制作副本（内部微步：预扫描→冲突裁决→逐文件传输）
-// 节点边界按不可逆副作用切：一次操作 = 一次原子提交单位
+// 单项 move 可带 newName（完整文件名）直接搬回原名。validateSource 在计划和实际执行时均复查。
+// 每个顶层源独立交付。成功见 transferredItems / createdURLs，跳过见 skippedSources，失败见 failures。
+// 取消时已有交付或真实失败则保留回执并标记 wasCancelled，否则抛 CancellationError。
+// 因取消未交付的项不计入失败或跳过。已有的真实失败仍优先决定终态。
 
 public struct TransferError: ClassifiedError {
     public let errorClass: ErrorClass

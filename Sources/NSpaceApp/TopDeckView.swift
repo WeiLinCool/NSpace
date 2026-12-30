@@ -29,6 +29,7 @@ protocol TopDeckDelegate: AnyObject {
     func deckGoBack()
     func deckGoForward()
     func deckGoUp()
+    func syncViewModeControl()
     func deckSetViewMode(_ mode: PaneViewMode)
     func deckSetLayout(_ layout: PaneLayout)
     func deckNewWorkspace()
@@ -46,7 +47,7 @@ protocol TopDeckDelegate: AnyObject {
 
 /// 自绘顶部甲板（M17 §1/§3/§6.2）：NSVisualEffectView(.titlebar) 内两行——
 /// 工作区标签条(28) + 发丝线 + 图标工具条(36) + 发丝线。密度对齐 QSpace（钮 24×24 / SF13 / 间距 4）。
-/// 工具条 A1 左右分野：左=侧栏│导航│视图三段（就近内容），弹性留白兼窗口拖动把手，右=动作│布局五段。
+/// 工具条 A1 左右分野：左=侧栏│导航│视图三段，右=动作│布局五段。横向放不下时视图、布局一起换行。
 /// 甲板空白处可拖动窗口，双击按系统 AppleActionOnDoubleClick 缩放/最小化。零新配色（Theme.accent/系统语义色/材质）。
 @MainActor
 final class TopDeckView: NSVisualEffectView {
@@ -74,6 +75,11 @@ final class TopDeckView: NSVisualEffectView {
     private let tasksButton = NSButton()
     private let trashButton = TrashDeckButton()
     private var tabRowLeading: NSLayoutConstraint!
+    private lazy var viewDivider = hairlineV()
+    private lazy var layoutDivider = hairlineV()
+    private var singleRowWidth: CGFloat = 0
+    private var singleRow: [NSLayoutConstraint] = []
+    private var wrappedRows: [NSLayoutConstraint] = []
 
     init() {
         super.init(frame: .zero)
@@ -129,6 +135,7 @@ final class TopDeckView: NSVisualEffectView {
         // 左簇：视图三段（square.grid.2x2 / list.bullet / rectangle.split.3x1）
         viewModeControl.segmentCount = 3
         viewModeControl.trackingMode = .selectOne
+        viewModeControl.setAccessibilityLabel(L10n.t("menu.view"))
         let viewSpecs = [("square.grid.2x2", "menu.viewAsIcons"), ("list.bullet", "menu.viewAsList"),
                          ("rectangle.split.3x1", "menu.viewAsColumns")]
         for (i, s) in viewSpecs.enumerated() {
@@ -168,6 +175,7 @@ final class TopDeckView: NSVisualEffectView {
         // 右簇：布局五段（rectangle 同族；PaneLayout.symbolName 与 §6.1 表一致）
         layoutControl.segmentCount = PaneLayout.allCases.count
         layoutControl.trackingMode = .selectOne
+        layoutControl.setAccessibilityLabel(L10n.t("menu.layout"))
         for (i, layout) in PaneLayout.allCases.enumerated() {
             layoutControl.setImage(NSImage.officialSymbol(layout.symbolName, accessibility: layout.localizedName),
                                    forSegment: i)
@@ -177,28 +185,34 @@ final class TopDeckView: NSVisualEffectView {
         layoutControl.target = self
         layoutControl.action = #selector(layoutClicked(_:))
 
-        // A1 左簇：侧栏｜导航｜视图（簇间 8pt + 发丝竖线 = 视觉 16pt 簇距）
-        let leftStack = NSStackView(views: [
-            sidebarButton, hairlineV(), navControl, hairlineV(), viewModeControl,
-        ])
-        leftStack.orientation = .horizontal
-        leftStack.alignment = .centerY
-        leftStack.spacing = 8
-        leftStack.translatesAutoresizingMaskIntoConstraints = false
-        // A1 右簇：动作四钮（内部 4pt）｜布局五段
+        // 导航和动作在第一行，视图和布局靠最后一行。单行时两行中心重合。
+        let navigation = NSStackView(views: [sidebarButton, hairlineV(), navControl])
+        navigation.orientation = .horizontal
+        navigation.alignment = .centerY
+        navigation.spacing = 8
         let actionsStack = NSStackView(views: [airdropButton, terminalButton, tasksButton, trashButton])
         actionsStack.orientation = .horizontal
         actionsStack.alignment = .centerY
         actionsStack.spacing = 4
-        let rightStack = NSStackView(views: [actionsStack, hairlineV(), layoutControl])
-        rightStack.orientation = .horizontal
-        rightStack.alignment = .centerY
-        rightStack.spacing = 8
-        rightStack.translatesAutoresizingMaskIntoConstraints = false
-
-        toolbarRow.translatesAutoresizingMaskIntoConstraints = false
-        toolbarRow.addSubview(leftStack)
-        toolbarRow.addSubview(rightStack)
+        for v in [navigation, viewDivider, viewModeControl, actionsStack, layoutDivider, layoutControl] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            toolbarRow.addSubview(v)
+        }
+        // 按控件自然宽度决定换行，不能拿已被压缩的 frame 反推。两端和中间各留 8pt。
+        let gap: CGFloat = 8
+        singleRowWidth = navigation.fittingSize.width + actionsStack.fittingSize.width
+            + viewModeControl.intrinsicContentSize.width + layoutControl.intrinsicContentSize.width
+            + 2 * (gap + 1 + gap) + 3 * gap
+        singleRow = [
+            toolbarRow.heightAnchor.constraint(equalToConstant: Self.toolbarRowHeight),
+            viewModeControl.leadingAnchor.constraint(equalTo: viewDivider.trailingAnchor, constant: gap),
+            actionsStack.trailingAnchor.constraint(equalTo: layoutDivider.leadingAnchor, constant: -gap),
+        ]
+        wrappedRows = [
+            toolbarRow.heightAnchor.constraint(equalToConstant: Self.toolbarRowHeight + 28),
+            viewModeControl.leadingAnchor.constraint(equalTo: toolbarRow.leadingAnchor, constant: gap),
+            actionsStack.trailingAnchor.constraint(equalTo: toolbarRow.trailingAnchor, constant: -gap),
+        ]
 
         // ── 发丝分隔线 ───────────────────────────────────────────────────
         let hair1 = hairlineH(), hair2 = hairlineH()
@@ -223,23 +237,48 @@ final class TopDeckView: NSVisualEffectView {
             hair1.leadingAnchor.constraint(equalTo: leadingAnchor),
             hair1.trailingAnchor.constraint(equalTo: trailingAnchor),
             hair1.heightAnchor.constraint(equalToConstant: 1),
-            // 行2：左簇顶格 leading，右簇顶格 trailing，中段弹性留白 = 窗口拖动把手
+            // 工具条：两端贴边，中段弹性留白 = 窗口拖动把手
             toolbarRow.topAnchor.constraint(equalTo: hair1.bottomAnchor),
             toolbarRow.leadingAnchor.constraint(equalTo: leadingAnchor),
             toolbarRow.trailingAnchor.constraint(equalTo: trailingAnchor),
-            toolbarRow.heightAnchor.constraint(equalToConstant: Self.toolbarRowHeight),
-            leftStack.leadingAnchor.constraint(equalTo: toolbarRow.leadingAnchor, constant: 8),
-            leftStack.centerYAnchor.constraint(equalTo: toolbarRow.centerYAnchor),
-            rightStack.trailingAnchor.constraint(equalTo: toolbarRow.trailingAnchor, constant: -8),
-            rightStack.centerYAnchor.constraint(equalTo: toolbarRow.centerYAnchor),
-            leftStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8),
+            navigation.leadingAnchor.constraint(equalTo: toolbarRow.leadingAnchor, constant: gap),
+            navigation.centerYAnchor.constraint(equalTo: toolbarRow.topAnchor, constant: Self.toolbarRowHeight / 2),
+            actionsStack.centerYAnchor.constraint(equalTo: navigation.centerYAnchor),
+            layoutControl.trailingAnchor.constraint(equalTo: toolbarRow.trailingAnchor, constant: -gap),
+            layoutControl.centerYAnchor.constraint(equalTo: toolbarRow.bottomAnchor, constant: -Self.toolbarRowHeight / 2),
+            viewModeControl.centerYAnchor.constraint(equalTo: layoutControl.centerYAnchor),
+            viewDivider.leadingAnchor.constraint(equalTo: navigation.trailingAnchor, constant: gap),
+            viewDivider.centerYAnchor.constraint(equalTo: navigation.centerYAnchor),
+            layoutDivider.trailingAnchor.constraint(equalTo: layoutControl.leadingAnchor, constant: -gap),
+            layoutDivider.centerYAnchor.constraint(equalTo: layoutControl.centerYAnchor),
             // 发丝线2（甲板底）
             hair2.topAnchor.constraint(equalTo: toolbarRow.bottomAnchor),
             hair2.leadingAnchor.constraint(equalTo: leadingAnchor),
             hair2.trailingAnchor.constraint(equalTo: trailingAnchor),
             hair2.heightAnchor.constraint(equalToConstant: 1),
             hair2.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        ] + singleRow)
+    }
+
+    // 甲板贴满右列。父列调宽时先换行，让甲板和下方窗格在同一轮布局中拿到正确高度。
+    override func resize(withOldSuperviewSize oldSize: NSSize) {
+        super.resize(withOldSuperviewSize: oldSize)
+        if let superview { fitToolbar(to: superview.bounds.width) }
+    }
+
+    // 首次装入已有尺寸的容器时，可能没有父视图缩放回调。
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitToolbar(to: newSize.width)
+    }
+
+    private func fitToolbar(to width: CGFloat) {
+        let wrap = width < singleRowWidth
+        guard viewDivider.isHidden != wrap else { return }
+        viewDivider.isHidden = wrap
+        layoutDivider.isHidden = wrap
+        NSLayoutConstraint.deactivate(wrap ? singleRow : wrappedRows)
+        NSLayoutConstraint.activate(wrap ? wrappedRows : singleRow)
     }
 
     // MARK: 同步（活动窗格/位置/布局变化时由 MainWindowController 回灌）
@@ -268,6 +307,8 @@ final class TopDeckView: NSVisualEffectView {
     /// 终端/任务/废纸篓恒可用——垃圾桶钮现在是"打开废纸篓"，跟选中态无关
     /// （旧版 `trashButton.isEnabled = hasSelection` 让它长期灰着，用户因此认为"没有废纸篓功能"）。
     func validateActions(hasSelection: Bool) {
+        // 菜单/快捷键切视图只触发活动窗格的状态更新，不一定伴随位置变化。
+        deckDelegate?.syncViewModeControl()
         airdropButton.isEnabled = hasSelection
         terminalButton.isEnabled = true
         tasksButton.isEnabled = true

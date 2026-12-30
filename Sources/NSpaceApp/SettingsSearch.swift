@@ -69,18 +69,35 @@ enum SettingsSearch {
         var contains: [Hit] = []
         for h in hits {
             let combined = h.text + " " + h.tabLabel
-            guard combined.localizedCaseInsensitiveContains(q) else { continue }
+            // 索引装配后状态仍会变化（例如出错时才出现的重试按钮）。
+            guard combined.localizedCaseInsensitiveContains(q), !h.view.isHiddenOrHasHiddenAncestor else { continue }
             if h.text.lowercased().hasPrefix(q.lowercased()) { prefix.append(h) } else { contains.append(h) }
         }
         return Array((prefix + contains).prefix(limit))
     }
 
-    /// 跳转到某一项：切页 → 滚到可见 → 闪一下高亮。
-    /// 闪高亮是必要的：切到一页十几项的页面后，光是"到了这一页"根本找不到是哪一项。
-    static func reveal(_ hit: Hit, in tabs: NSTabView) {
+    /// 命中行标题时，把焦点给同一行的主控件（例如快捷键录制钮），不执行其动作。
+    private static func destination(for view: NSView) -> NSView {
+        guard view is NSTextField, let row = view.superview as? NSStackView,
+              row.orientation == .horizontal else { return view }
+        return row.arrangedSubviews.first { $0 is NSControl && !($0 is NSTextField) } ?? view
+    }
+
+    static func reveal(_ hit: Hit, in tabs: NSTabView, fallback: NSSearchField) {
         tabs.selectTabViewItem(at: hit.tabIndex)
-        hit.view.scrollToVisible(hit.view.bounds.insetBy(dx: -8, dy: -8))
-        flash(hit.view)
+        // 切页和结果区高度都会改变裁剪区域。先完成布局，再用实际文档坐标定位。
+        let window = tabs.window
+        window?.contentView?.layoutSubtreeIfNeeded()
+        let target = destination(for: hit.view)
+        if !target.acceptsFirstResponder || window?.makeFirstResponder(target) != true {
+            window?.makeFirstResponder(fallback)
+        }
+        ensureVisible(target)
+        flash(target)
+    }
+
+    static func ensureVisible(_ target: NSView) {
+        target.scrollToVisible(target.bounds.insetBy(dx: -8, dy: -8))
     }
 
     /// 在控件外圈闪一层强调色描边（1.2s 后自行消失，不留残留层）
@@ -88,7 +105,7 @@ enum SettingsSearch {
         view.wantsLayer = true
         guard let layer = view.layer else { return }
         let ring = CALayer()
-        ring.frame = view.bounds.insetBy(dx: -3, dy: -3)
+        ring.frame = view.bounds.insetBy(dx: -4, dy: -4)
         ring.cornerRadius = 4
         ring.borderWidth = 2
         ring.borderColor = Theme.accent.cgColor

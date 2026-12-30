@@ -2,6 +2,7 @@ import AppKit
 import QuickLookUI
 import NSpaceContracts
 import DirectoryReader
+import ColorRulesEngine
 import IconThumb
 
 /// Miller 分栏视图（M9 ⌘3，QSpace/Finder 式）：水平滚动 NSStackView 排多列，
@@ -371,8 +372,9 @@ final class FileColumnViewController: NSViewController, FilePaneContent, FilePan
 
     func menu(for column: ColumnUnit) -> NSMenu {
         if let i = columns.firstIndex(where: { $0 === column }) { focusedColumnIndex = i }
-        return FileContextMenuBuilder.menu(selection: column.selectedItems,
-                                           directory: column.directory, target: self)
+        let menu = FileContextMenuBuilder.menu(selection: column.selectedItems,
+                                              directory: column.directory, target: self)
+        return trackFileMenuFocus(menu)
     }
 
     func isCut(_ url: URL) -> Bool { coordinator?.isCut(url) ?? false }
@@ -403,6 +405,9 @@ final class FileColumnViewController: NSViewController, FilePaneContent, FilePan
         }
         column.tableView.scrollRowToVisible(row)
         guard let cell = column.tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? NameCellView else { return }
+        guard let commit = InlineRenameCoordinator.prepareCommit(for: item, using: coordinator, onFailure: { [weak self, weak column] in
+            if let column { self?.flashRenameError(in: column, row: row) }
+        }) else { return }
         cell.beginRename(
             for: item,
             using: renameCoordinator,
@@ -410,10 +415,7 @@ final class FileColumnViewController: NSViewController, FilePaneContent, FilePan
             prepareVisibleFrame: { [weak column] in
                 column?.tableView.scrollRowToVisible(row)
             },
-            onCommit: { [weak self, weak column] newName in
-                guard let self, let column else { return nil }
-                return await self.submitRenameAndAwaitURL(item, newName: newName, in: column, fallbackRow: row)
-            },
+            onCommit: commit,
             onFinish: { [weak self, weak column] renamedURL, restoreFocus in
                 guard let self else { return }
                 if let renamedURL, let column {
@@ -439,23 +441,6 @@ final class FileColumnViewController: NSViewController, FilePaneContent, FilePan
         guard column.items.indices.contains(next) else { return }
         column.highlight(url: column.items[next].url)
         beginRename(in: column, row: next)
-    }
-
-    private func submitRenameAndAwaitURL(_ item: FileItem, newName: String,
-                                         in column: ColumnUnit, fallbackRow: Int) async -> URL? {
-        guard let coordinator else { return nil }
-        return await withCheckedContinuation { continuation in
-            coordinator.rename(item.url, to: newName) { [weak self, weak column] ok in
-                if !ok {
-                    if let column {
-                        self?.flashRenameError(in: column, row: fallbackRow)
-                    }
-                    continuation.resume(returning: nil)
-                } else {
-                    continuation.resume(returning: item.url.deletingLastPathComponent().appendingPathComponent(newName))
-                }
-            }
-        }
     }
 
     private func flashRenameError(in column: ColumnUnit, row: Int) {
@@ -700,6 +685,9 @@ final class ColumnUnit: NSView, NSTableViewDataSource, NSTableViewDelegate {
         tableView.usesAutomaticRowHeights = false
         tableView.allowsMultipleSelection = true
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(colorRulesChanged(_:)),
+            name: ColorRulesBridge.didChange, object: nil)
         tableView.dataSource = self
         tableView.delegate = self
         tableView.target = self
@@ -834,6 +822,16 @@ final class ColumnUnit: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
+    @objc private func colorRulesChanged(_ notification: Notification) {
+        refreshColors(ColorRulesBridge.shared.snapshot)
+    }
+
+    func refreshColors(_ rules: ColorRuleSet?) {
+        FileColorMark.refresh(in: tableView, rules: rules) { [items] row in
+            items.indices.contains(row) ? items[row] : nil
+        }
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard items.indices.contains(row) else { return nil }
         let item = items[row]
@@ -842,6 +840,7 @@ final class ColumnUnit: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let cut = owner?.isCut(item.url) ?? false
         cell.configure(icon: Formatters.icon(for: item), name: item.name,
                        dimmed: item.isHidden || cut)
+        FileColorMark.apply(item, to: cell)
         return cell
     }
 

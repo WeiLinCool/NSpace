@@ -105,15 +105,23 @@ public struct OperationSpec: Sendable {
     public let contents: Data?
     /// `batchRename` 专用：待执行的「源 URL → 目标新名」配对清单
     public let renamePairs: [RenamePair]?
+    /// 可选的只读前置条件。排队期间同一路径可能已经换了对象。
+    public let validateSource: (@Sendable (URL) throws -> Void)?
+
+    public func validateSources() throws {
+        guard let validateSource else { return }
+        try sources.forEach(validateSource)
+    }
 
     public init(kind: Kind, sources: [URL], destination: URL? = nil, newName: String? = nil,
                 archiveOptions: ArchiveOptions? = nil, contents: Data? = nil,
-                renamePairs: [RenamePair]? = nil) {
+                renamePairs: [RenamePair]? = nil, validateSource: (@Sendable (URL) throws -> Void)? = nil) {
         self.kind = kind; self.sources = sources
         self.destination = destination; self.newName = newName
         self.archiveOptions = archiveOptions
         self.contents = contents
         self.renamePairs = renamePairs
+        self.validateSource = validateSource
     }
 }
 
@@ -227,6 +235,20 @@ public struct RenamedItem: Sendable, Hashable {
     }
 }
 
+/// copy / move / duplicate 真正完成的一个顶层源。撤销应按原始全名还原，不能从输入猜落点。
+public struct TransferredItem: Sendable, Hashable {
+    public let source: URL
+    public let destination: URL
+    /// 合并后的目录含目标原有内容，不能整目录搬回或删除。
+    public let merged: Bool
+
+    public init(source: URL, destination: URL, merged: Bool = false) {
+        self.source = source
+        self.destination = destination
+        self.merged = merged
+    }
+}
+
 /// 操作真实成败凭证（Proof Owner 产物）
 /// 单项失败：**部分成功**的操作用它如实汇报哪一项没成、为什么。
 ///
@@ -258,15 +280,26 @@ public struct OperationReceipt: Sendable {
     /// 逐项失败清单。非空 = 部分成功：内核据此把状态判为 .failed（状态说真话），
     /// 但**回执照样存下来**，让 UI 能为真落地的那部分注册撤销并如实汇报。
     public let failures: [OperationFailure]
+    /// 传输按输入顺序记录成功项。顶层成功数取此数组的 count，filesDone 统计目录内的文件。
+    public let transferredItems: [TransferredItem]
+    /// 冲突裁决跳过的原始源（包括未提供裁决的冲突）。无落点，不参与撤销。
+    public let skippedSources: [URL]
+    /// 节点确实因取消提前停止，仍有已交付项或真实失败需要保留。全部提交后收到取消不置位。
+    public let wasCancelled: Bool
 
     public init(id: UUID, filesDone: Int, bytesDone: Int64, duration: TimeInterval,
                 createdURLs: [URL] = [], trashedItems: [TrashedItem] = [],
                 renamedItems: [RenamedItem] = [],
-                failures: [OperationFailure] = []) {
+                failures: [OperationFailure] = [],
+                transferredItems: [TransferredItem] = [], skippedSources: [URL] = [],
+                wasCancelled: Bool = false) {
         self.id = id; self.filesDone = filesDone; self.bytesDone = bytesDone; self.duration = duration
         self.createdURLs = createdURLs; self.trashedItems = trashedItems
         self.renamedItems = renamedItems
         self.failures = failures
+        self.transferredItems = transferredItems
+        self.skippedSources = skippedSources
+        self.wasCancelled = wasCancelled
     }
 }
 

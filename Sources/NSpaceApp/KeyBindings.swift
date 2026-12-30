@@ -4,6 +4,10 @@ import AppKit
 /// 键存储格式 "kb.<id>" = "<modsRaw>|<key>"；缺省用注册表默认值。
 @MainActor
 enum KeyBindings {
+    static var defaults = UserDefaults.standard
+    static let didChange = Notification.Name("NSpace.KeyBindings.didChange")
+    typealias Binding = (key: String, mods: NSEvent.ModifierFlags)
+
     struct Entry {
         let id: String
         let titleKey: String     // 设置窗显示名（本地化键）
@@ -29,6 +33,8 @@ enum KeyBindings {
         Entry(id: "newFolderWithSelection", titleKey: "menu.newFolderWithSelection", defaultKey: "n", defaultMods: [.command, .control]),
         Entry(id: "newFile", titleKey: "menu.newFile", defaultKey: "n", defaultMods: [.command, .option]),
         Entry(id: "batchRename", titleKey: "menu.batchRename", defaultKey: "r", defaultMods: [.command, .shift]),
+        Entry(id: "browseArchive", titleKey: "menu.browseArchive", defaultKey: "o", defaultMods: [.command, .option]),
+        Entry(id: "folderSync", titleKey: "menu.folderSync", defaultKey: "s", defaultMods: [.command, .shift]),
         Entry(id: "quickLook", titleKey: "menu.quickLook", defaultKey: " ", defaultMods: []),
         Entry(id: "getInfo", titleKey: "menu.getInfo", defaultKey: "i", defaultMods: [.command]),
         Entry(id: "duplicate", titleKey: "menu.duplicate", defaultKey: "d", defaultMods: [.command]),
@@ -48,6 +54,9 @@ enum KeyBindings {
         Entry(id: "goDown", titleKey: "menu.goDown", defaultKey: "\u{F701}", defaultMods: [.command]),
         Entry(id: "goToPath", titleKey: "menu.goToPath", defaultKey: "l", defaultMods: [.command]),
         Entry(id: "goTrash", titleKey: "menu.goTrash", defaultKey: "", defaultMods: []),
+        Entry(id: "remoteLocations", titleKey: "menu.remoteLocations", defaultKey: "k", defaultMods: [.command]),
+        Entry(id: "quickLaunch", titleKey: "menu.quickLaunch", defaultKey: "p", defaultMods: [.command]),
+        Entry(id: "toggleDesktop", titleKey: "desktop.toggle", defaultKey: "", defaultMods: []),
         // 用户点名默认：⌘F 当前文件夹、⇧⌘F 全局
         Entry(id: "searchHere", titleKey: "menu.searchHere", defaultKey: "f", defaultMods: [.command]),
         Entry(id: "searchGlobal", titleKey: "menu.searchGlobal", defaultKey: "f", defaultMods: [.command, .shift]),
@@ -70,24 +79,44 @@ enum KeyBindings {
         registry.first { $0.id == id }
     }
 
-    /// 当前生效绑定（用户覆盖 > 注册表默认）
-    static func binding(_ id: String) -> (key: String, mods: NSEvent.ModifierFlags) {
-        guard let e = entry(id) else { return ("", []) }
-        if let raw = UserDefaults.standard.string(forKey: "kb.\(id)") {
-            let parts = raw.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
-            if parts.count == 2, let mods = UInt(parts[0]) {
-                return (String(parts[1]), NSEvent.ModifierFlags(rawValue: mods))
-            }
+    private static func custom(_ id: String) -> Binding? {
+        guard let raw = defaults.string(forKey: "kb.\(id)") else { return nil }
+        let parts = raw.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, let mods = UInt(parts[0]) else { return nil }
+        return (String(parts[1]), .init(rawValue: mods))
+    }
+
+    /// 先分配所有显式设置（包括显式清空），再分配未被占用的默认键。
+    /// 只改变实际生效值，不把被占用的默认项写成清空，否则改键后无法自动恢复。
+    static func binding(_ id: String) -> Binding {
+        guard let entry = entry(id) else { return ("", []) }
+        if let override = custom(id) { return override }
+        guard !entry.defaultKey.isEmpty else { return ("", []) }
+        for other in registry where other.id != id {
+            guard let override = custom(other.id),
+                  override.mods.intersection(GlobalHotkeyChord.supported) == entry.defaultMods else { continue }
+            if override.key.lowercased() == entry.defaultKey ||
+                (override.key == "\u{7f}" && entry.defaultKey == "\u{8}") { return ("", []) }
         }
-        return (e.defaultKey, e.defaultMods)
+        return (entry.defaultKey, entry.defaultMods)
+    }
+
+    /// 判重只关心组合键是否有主。被压住的默认键一定已有显式绑定，单次遍历即可。
+    static func hasLocalBinding(_ shortcut: WorkspaceHotkey) -> Bool {
+        registry.contains { entry in
+            let current = custom(entry.id) ?? (key: entry.defaultKey, mods: entry.defaultMods)
+            return shortcut.matches(key: current.key, mods: current.mods)
+        }
     }
 
     static func set(_ id: String, key: String, mods: NSEvent.ModifierFlags) {
-        UserDefaults.standard.set("\(mods.rawValue)|\(key)", forKey: "kb.\(id)")
+        defaults.set("\(mods.rawValue)|\(key)", forKey: "kb.\(id)")
+        NotificationCenter.default.post(name: didChange, object: nil)
     }
 
     static func reset(_ id: String) {
-        UserDefaults.standard.removeObject(forKey: "kb.\(id)")
+        defaults.removeObject(forKey: "kb.\(id)")
+        NotificationCenter.default.post(name: didChange, object: nil)
     }
 
     /// 应用到菜单项（MainMenu 构建时调用）
@@ -127,5 +156,7 @@ enum KeyBindings {
     /// 变更后重建主菜单即时生效
     static func rebuildMenus() {
         NSApp.mainMenu = MainMenu.build()
+        GlobalHotkey.apply()
+        WorkspaceHotkeys.shared.revalidate()
     }
 }

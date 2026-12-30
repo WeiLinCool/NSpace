@@ -3,11 +3,12 @@ import QuickLookUI
 import UniformTypeIdentifiers
 import NSpaceContracts
 import IconThumb
+import ColorRulesEngine
 
 /// 交互上报的图标网格集合视图：点击即请求激活所属窗格；右键菜单钩子；
 /// 空格 Quick Look、双击打开；Return/F2/单击已选重命名
 @MainActor
-final class IconGridCollectionView: NSCollectionView {
+final class IconGridCollectionView: NSCollectionView, SingleClickRenameView {
     var onInteract: (() -> Void)?
     /// 右键菜单提供者：入参为点击到的条目（nil 表示空白区，走目录级菜单）
     var menuProvider: ((IndexPath?) -> NSMenu?)?
@@ -20,16 +21,22 @@ final class IconGridCollectionView: NSCollectionView {
     var urlForIndexPathProvider: ((IndexPath) -> URL?)?
     var indexPathForURLProvider: ((URL) -> IndexPath?)?
     var dragInitiated = false
-    private var pendingRenameToken = 0
+    let pendingRename = PendingClickRename()
 
-    func cancelPendingRename() { pendingRenameToken += 1 }
+    func cancelPendingRename() { pendingRename.cancel() }
+
+    // 程序化重新选中、显露等路径会先清空选区，AppKit 此时不一定通知 delegate。
+    override func deselectAll(_ sender: Any?) {
+        cancelPendingRename()
+        super.deselectAll(sender)
+    }
 
     override func mouseDown(with event: NSEvent) {
+        cancelPendingRename()
         let wasPaneActive = isPaneActiveProvider?() ?? true
         onInteract?()
         let point = convert(event.locationInWindow, from: nil)
         let ip = indexPathForItem(at: point)
-        if event.clickCount >= 2 { cancelPendingRename() }
 
         let inNameArea: Bool
         if let ip, let cell = item(at: ip) as? FileIconItem {
@@ -59,18 +66,21 @@ final class IconGridCollectionView: NSCollectionView {
             return
         }
 
-        if willScheduleRename, !dragInitiated, let targetURL, let fire = onSingleClickRename {
-            pendingRenameToken += 1
-            let token = pendingRenameToken
-            let delay = NSEvent.doubleClickInterval
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.pendingRenameToken == token, !self.dragInitiated else { return }
-                guard let resolved = self.indexPathForURLProvider?(targetURL),
-                      self.selectionIndexPaths.count == 1,
-                      self.selectionIndexPaths.contains(resolved) else { return }
-                fire(resolved)
-            }
+        if let targetURL, onSingleClickRename != nil {
+            pendingRename.schedule(targetURL, in: self)
         }
+    }
+
+    func renameIfStillSelected(_ url: URL) {
+        guard let index = indexPathForURLProvider?(url), selectionIndexPaths.count == 1,
+              selectionIndexPaths.contains(index), urlForIndexPathProvider?(index) == url else { return }
+        onSingleClickRename?(index)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        cancelPendingRename()
+        return true
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -85,6 +95,7 @@ final class IconGridCollectionView: NSCollectionView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        cancelPendingRename()
         onInteract?()
         let point = convert(event.locationInWindow, from: nil)
         let ip = indexPathForItem(at: point)
@@ -180,6 +191,15 @@ final class FileIconItem: NSCollectionViewItem {
         return label.bounds.insetBy(dx: -4, dy: -4).contains(local)
     }
 
+    /// wrappingLabel 可选中文字，会借用窗口的 field editor。只认本单元的只读名称，
+    /// 同一窗口稍后可能把这个编辑器交给重命名框或其他输入控件。
+    static func isReadOnlyNameEditor(_ editor: NSText) -> Bool {
+        guard editor.isFieldEditor, !editor.isEditable,
+              let field = editor.delegate as? NSTextField, !field.isEditable,
+              let item = field.superview?.nextResponder as? FileIconItem else { return false }
+        return field === item.label && field.currentEditor() === editor
+    }
+
     private func updateSelection() {
         let active = isSelected || highlightState == .forSelection
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -252,6 +272,8 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
 
     // 分组视图态（M26 v2）：section↔model 下标映射的唯一真源，别处严禁散落 index 算术。
     // 不分组时为单 section 全量（identity 映射）；分组时每 section 一组。
+    // 与 sections 同时更新。行内重命名期间 model.items 可能已经增删或重排。
+    private var displayedItems: [FileItem] = []
     private var sections: [FileGrouping.Group] = []
     // 折叠已取消（用户要求：分组头印在背景条上，不是可伸缩控件）。
     // 保留一个恒空集合会留下"看着能折其实不能"的半截实现，所以整块拿掉。
@@ -324,7 +346,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
         collectionView.isPaneActiveProvider = { [weak self] in self?.isPaneActiveProvider?() ?? true }
         collectionView.urlForIndexPathProvider = { [weak self] ip in self?.fileItem(at: ip)?.url }
         collectionView.indexPathForURLProvider = { [weak self] url in
-            guard let self, let idx = self.model.itemIndex(forURL: url) else { return nil }
+            guard let self, let idx = self.displayedIndex(forURL: url) else { return nil }
             return self.indexPath(forModelIndex: idx)
         }
         collectionView.onDoubleClick = { [weak self] ip in
@@ -351,6 +373,9 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
         NotificationCenter.default.addObserver(
             self, selector: #selector(fontSettingChanged(_:)),
             name: .nspaceColumnsChanged, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(colorRulesChanged(_:)),
+            name: ColorRulesBridge.didChange, object: nil)
 
         // 底部工具条：图标大小滑块（4pt 网格：高 24、右缘 8）
         let separator = NSBox()
@@ -474,6 +499,17 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
         emptyLabel.isHidden = false
     }
 
+    @objc private func colorRulesChanged(_ notification: Notification) {
+        refreshColors(ColorRulesBridge.shared.snapshot)
+    }
+
+    func refreshColors(_ rules: ColorRuleSet?) {
+        for ip in collectionView.indexPathsForVisibleItems() {
+            guard let cell = collectionView.item(at: ip) as? FileIconItem else { continue }
+            FileColorMark.apply(fileItem(at: ip), to: cell.view, grid: true, rules: rules)
+        }
+    }
+
     /// 仅重绘可见项（剪切灰显变化，无需重建/重新读盘）
     func redraw() {
         for ip in collectionView.indexPathsForVisibleItems() {
@@ -491,13 +527,14 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
 
     /// 依当前 model.items（reader 已排序）重建 section 序列 + 刷过滤药丸。
     private func rebuildSections() {
+        displayedItems = model.items
         if groupingActive {
-            var gs = FileGrouping.buckets(model.items, key: model.sort.key, ascending: model.sort.ascending)
+            var gs = FileGrouping.buckets(displayedItems, key: model.sort.key, ascending: model.sort.ascending)
             if let only = groupFilterKey, !gs.contains(where: { $0.key == only }) { groupFilterKey = nil }
             if let only = groupFilterKey { gs = gs.filter { $0.key == only } }
             sections = gs
         } else {
-            sections = [FileGrouping.Group(key: "__all__", title: "", indices: Array(model.items.indices))]
+            sections = [FileGrouping.Group(key: "__all__", title: "", indices: Array(displayedItems.indices))]
             groupFilterKey = nil
         }
         updateFilterPill()
@@ -505,7 +542,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
         flowLayout.invalidateLayout()
     }
 
-    /// section+item 下标 → model.items 下标
+    /// section+item 下标 → 展示快照下标
     private func modelIndex(at ip: IndexPath) -> Int? {
         guard sections.indices.contains(ip.section) else { return nil }
         let sec = sections[ip.section]
@@ -514,11 +551,16 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
     }
 
     private func fileItem(at ip: IndexPath) -> FileItem? {
-        guard let i = modelIndex(at: ip), model.items.indices.contains(i) else { return nil }
-        return model.items[i]
+        guard let i = modelIndex(at: ip), displayedItems.indices.contains(i) else { return nil }
+        return displayedItems[i]
     }
 
-    /// model 下标 → indexPath（在被过滤掉的 section 内 → nil）
+    private func displayedIndex(forURL url: URL) -> Int? {
+        if renameCoordinator.isEditing { return displayedItems.firstIndex { $0.url == url } }
+        return model.itemIndex(forURL: url)
+    }
+
+    /// 展示快照下标 → indexPath（在被过滤掉的 section 内 → nil）
     private func indexPath(forModelIndex idx: Int) -> IndexPath? {
         for (s, sec) in sections.enumerated() {
             if let pos = sec.indices.firstIndex(of: idx) { return IndexPath(item: pos, section: s) }
@@ -595,7 +637,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
 
     /// 对当前可见项发起缺失的缩略图请求；不再可见的在飞请求全部取消
     func refreshVisibleDecorations() {
-        guard view.window != nil, !model.items.isEmpty else { return }
+        guard view.window != nil, !displayedItems.isEmpty else { return }
         var wanted = Set<URL>()
         for ip in collectionView.indexPathsForVisibleItems() {
             guard let item = fileItem(at: ip) else { continue }
@@ -631,7 +673,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
             guard let cg else { return }
             let image = NSImage(cgImage: cg, size: NSSize(width: 128, height: 128))
             self.thumbOverlay[url] = image
-            guard let idx = self.model.items.firstIndex(where: { $0.url == url }),
+            guard let idx = self.displayedItems.firstIndex(where: { $0.url == url }),
                   let ip = self.indexPath(forModelIndex: idx),
                   let cell = self.collectionView.item(at: ip) as? FileIconItem
             else { return }
@@ -654,7 +696,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
     func select(urls: [URL], scroll: Bool = true) {
         let wanted = Set(urls.map { $0.standardizedFileURL.path })
         var paths = Set<IndexPath>()
-        for (i, item) in model.items.enumerated()
+        for (i, item) in displayedItems.enumerated()
         where wanted.contains(item.url.standardizedFileURL.path) {
             if let ip = indexPath(forModelIndex: i) { paths.insert(ip) }
         }
@@ -671,7 +713,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
     func prepareReveal(_ url: URL, rename: Bool, focus: Bool) {
         pendingReveal = (url, rename, focus)
         if !model.isLoading, model.isLoadedDirectory(forParentOf: url) {
-            if let idx = model.itemIndex(forURL: url), indexPath(forModelIndex: idx) != nil {
+            if let idx = displayedIndex(forURL: url), indexPath(forModelIndex: idx) != nil {
                 revealPendingIfPossible()
             } else if FileManager.default.fileExists(atPath: url.path) {
                 model.reload()
@@ -693,7 +735,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
     private func revealPendingIfPossible() {
         // 标准化路径比较 + 大小写兜底，判据统一在 model.itemIndex(forURL:)（I-39/I-55 同病同修）
         guard let pending = pendingReveal else { return }
-        guard let idx = model.itemIndex(forURL: pending.url),
+        guard let idx = displayedIndex(forURL: pending.url),
               let ip = indexPath(forModelIndex: idx)
         else {
             // 目标目录已载入却找不到目标：作废 pending，否则日后会"幽灵跳选"并抢走键盘焦点
@@ -725,6 +767,11 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
         collectionView.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
         view.layoutSubtreeIfNeeded()
         guard let cell = collectionView.item(at: ip) as? FileIconItem else { return }
+        guard let commit = InlineRenameCoordinator.prepareCommit(for: item, using: coordinator, onFailure: { [weak self] in
+            guard let self else { return }
+            let index = self.displayedIndex(forURL: item.url).flatMap { self.indexPath(forModelIndex: $0) }
+            self.flashRenameError(at: index ?? ip)
+        }) else { return }
         cell.setEditingAppearance(true)
         renameCoordinator.begin(
             item: item,
@@ -734,9 +781,7 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
             prepareVisibleFrame: { [weak self] in
                 self?.collectionView.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
             },
-            commitRename: { [weak self] newName in
-                await self?.submitRenameAndAwaitURL(item, newName: newName, at: ip)
-            },
+            commitRename: commit,
             finishUI: { [weak self, weak cell] renamedURL, restoreFocus in
                 cell?.setEditingAppearance(false)
                 guard let self else { return }
@@ -763,26 +808,6 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
         selectionURLCache = [model.items[nextIdx].url]
         onSelectionChange?()
         beginRename(at: nextIP)
-    }
-
-    private func submitRenameAndAwaitURL(_ item: FileItem, newName: String, at ip: IndexPath) async -> URL? {
-        guard let coordinator else { return nil }
-        return await withCheckedContinuation { continuation in
-            coordinator.rename(item.url, to: newName) { [weak self] ok in
-                if !ok {
-                    if let currentIdx = self?.model.itemIndex(forURL: item.url),
-                       let currentIP = self?.indexPath(forModelIndex: currentIdx) {
-                        self?.flashRenameError(at: currentIP)
-                    } else {
-                        self?.flashRenameError(at: ip)
-                    }
-                    continuation.resume(returning: nil)
-                } else {
-                    let renamed = item.url.deletingLastPathComponent().appendingPathComponent(newName)
-                    continuation.resume(returning: renamed)
-                }
-            }
-        }
     }
 
     private func flashRenameError(at ip: IndexPath) {
@@ -815,7 +840,8 @@ final class FileIconGridViewController: NSViewController, FilePaneContent, FileP
     // MARK: 右键菜单（复用 builder；未实现的动作自动灰显）
 
     private func buildMenu() -> NSMenu {
-        FileContextMenuBuilder.menu(selection: selectedItems, directory: model.directory, target: self)
+        let menu = FileContextMenuBuilder.menu(selection: selectedItems, directory: model.directory, target: self)
+        return trackFileMenuFocus(menu)
     }
 
     // MARK: 菜单命令（响应链；语义与列表一致）
@@ -917,6 +943,7 @@ extension FileIconGridViewController: NSCollectionViewDataSource, NSCollectionVi
         // 快路径先出类型图标；已到货的内容缩略图直接用（升级路径见 requestThumbnail）
         cell.configure(icon: thumbOverlay[file.url] ?? Formatters.fullIcon(for: file),
                        name: file.name, dimmed: file.isHidden || cut)
+        FileColorMark.apply(file, to: cell.view, grid: true)
         return item
     }
 
@@ -959,6 +986,7 @@ extension FileIconGridViewController: NSCollectionViewDataSource, NSCollectionVi
     }
 
     private func selectionDidChange() {
+        collectionView.cancelPendingRename()
         // I-32：用户点选经此（didSelect/didDeselect）→ 记账真源
         selectionURLCache = Set(selectedURLs)
         onSelectionChange?()
@@ -968,7 +996,7 @@ extension FileIconGridViewController: NSCollectionViewDataSource, NSCollectionVi
     }
 
     private func itemScreenRect(for url: URL) -> NSRect {
-        guard let idx = model.items.firstIndex(where: { $0.url == url }),
+        guard let idx = displayedItems.firstIndex(where: { $0.url == url }),
               let ip = indexPath(forModelIndex: idx),
               let attrs = collectionView.layoutAttributesForItem(at: ip),
               let window = view.window else { return .zero }

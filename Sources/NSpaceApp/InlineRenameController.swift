@@ -1,6 +1,61 @@
 import AppKit
 import NSpaceContracts
 
+/// 列表和分栏用同一种表，图标用集合视图。这里只管尚未执行的单击，不结束已有编辑。
+@MainActor
+protocol SingleClickRenameView: NSView {
+    var pendingRename: PendingClickRename { get }
+    var isPaneActiveProvider: (() -> Bool)? { get }
+    var dragInitiated: Bool { get }
+    func renameIfStillSelected(_ url: URL)
+}
+
+@MainActor
+final class PendingClickRename: NSObject {
+    private var task: Task<Void, Never>?
+
+    private func eligible(_ view: any SingleClickRenameView, in window: NSWindow) -> Bool {
+        view.window === window && window.firstResponder === view && window.attachedSheet == nil
+            && !view.isHiddenOrHasHiddenAncestor && !view.dragInitiated && (view.isPaneActiveProvider?() ?? true)
+    }
+
+    @discardableResult
+    func schedule(_ url: URL, in view: any SingleClickRenameView) -> Task<Void, Never>? {
+        cancel()
+        guard let window = view.window, eligible(view, in: window) else { return nil }
+        // 即使 sheet 在双击间隔内又关闭、焦点或选区又回来，旧请求也必须失效。
+        let center = NotificationCenter.default
+        for name in [NSWindow.willBeginSheetNotification, NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
+            center.addObserver(self, selector: #selector(invalidate(_:)), name: name, object: window)
+        }
+        if let table = view as? NSTableView {
+            center.addObserver(self, selector: #selector(invalidate(_:)), name: NSTableView.selectionDidChangeNotification, object: table)
+        }
+        let deadline = ContinuousClock.now + .seconds(NSEvent.doubleClickInterval)
+        task = Task { [weak self, weak view, weak window] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.clear()
+            guard let view, let window, self.eligible(view, in: window) else { return }
+            view.renameIfStillSelected(url)
+        }
+        return task
+    }
+
+    @objc private func invalidate(_ notification: Notification) { cancel() }
+
+    func cancel() {
+        guard let task else { return }
+        task.cancel()
+        clear()
+    }
+
+    private func clear() {
+        NotificationCenter.default.removeObserver(self)
+        task = nil
+    }
+}
+
 /// 行内重命名规则与统一文本框 + 生命周期协调器（MIT 独立公理：三视图共享同一编辑状态机）
 @MainActor
 final class InlineRenameField: NSTextField, NSTextFieldDelegate {
@@ -164,6 +219,20 @@ final class InlineRenameCoordinator {
     private(set) var isCommitting = false
 
     var isEditing: Bool { activeField != nil || isCommitting }
+
+    /// 三视图都在显示编辑框前固定条目。闭包只持有本次编辑的身份，不能从刷新后的行重新取。
+    static func prepareCommit(for item: FileItem, using coordinator: FileOpsCoordinator?,
+                              onFailure: @escaping () -> Void) -> ((String) async -> URL?)? {
+        guard let expected = DirectoryEntryID(item.url), expected.matches(item) else {
+            onFailure()
+            return nil
+        }
+        return { [weak coordinator] name in
+            let result = await coordinator?.rename(item.url, to: name, expected: expected)
+            if result == nil { onFailure() }
+            return result
+        }
+    }
 
     /// 统一单击触发重命名谓词：仅活跃窗格 + 名称区 + 无拖拽 + 单击 + 单选 + 点中已选行 + 无修饰键 + 非分组头
     static func shouldScheduleSingleClickRename(

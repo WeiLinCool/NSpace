@@ -1,0 +1,9 @@
+"remote.defaultSSH" = "改用 SSH 默认身份";
+"remote.anonymous" = "改用匿名访问";
+"remote.repeatSSH" = "请重新提供上次连接所用的 SSH 身份信息，或选择“改用 SSH 默认身份”。";
+"remote.repeatLogin" = "请重新填写凭证。如需匿名连接，请点“改用匿名访问”。";
+"remote.ftpUpload" = "上传还需服务器支持 EPSV 和 STOU，并确认文件名。";
+"remote.uploadedAs" = "服务器已将上传的文件另存为“%@”。";
+"remote.uploadedAsRefreshFailed" = "列表未更新。服务器已将上传的文件另存为“%@”。";
+"remote.noneDisplayable" = "此文件夹中有项目无法显示。";
+"remote.withOmissions" = "%@  ·  %ld 项未显示";

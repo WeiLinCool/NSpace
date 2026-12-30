@@ -23,7 +23,7 @@ public actor OperationKernel {
     private var nodes: [OperationSpec.Kind: any OperationNode] = [:]
     private var arbiter: (any ConflictArbiter)?
     private var runs: [UUID: Run] = [:]
-    /// 成功终态的节点凭证留存（createdURLs / trashedItems 供 UI 选中/撤销读取；纯派生存档，非状态机分支）
+    /// 节点返回的真实凭证，部分失败或中途取消也可能已有可撤销的成果。
     private var receipts: [UUID: OperationReceipt] = [:]
     private var order: [UUID] = []
     private var observers: [UUID: AsyncStream<OperationProjection>.Continuation] = [:]
@@ -91,7 +91,7 @@ public actor OperationKernel {
                                    currentPath: r.currentPath)
     }
 
-    /// 成功终态凭证（createdURLs / trashedItems）；未完成或非成功返回 nil
+    /// 任一终态均可取回节点返回的凭证。没有回执或历史已回收时返回 nil。
     public func receipt(_ id: UUID) -> OperationReceipt? { receipts[id] }
 
     // MARK: 内部：调度与状态提交
@@ -127,7 +127,9 @@ public actor OperationKernel {
             }
         )
         do {
+            try Task.checkCancellation()
             let receipt = try await node.execute(spec, context: context)
+            // 节点返回时可能已实际提交。此后即使收到取消，也必须按真实回执结算。
             receipts[id] = receipt
             commit(id) { run in
                 run.filesDone = receipt.filesDone
@@ -140,6 +142,8 @@ public actor OperationKernel {
                             ? first.message
                             : "\(first.message)（另有 \(receipt.failures.count - 1) 项失败）",
                         errorClass: first.errorClass)
+                } else if receipt.wasCancelled {
+                    run.state = .cancelled
                 } else {
                     run.state = .completed
                 }
@@ -156,10 +160,29 @@ public actor OperationKernel {
     }
 
     private func arbitrateConflicts(id: UUID, conflicts: [FileConflict]) async -> [URL: ConflictDecision]? {
+        guard !Task.isCancelled, let task = runs[id]?.task, !task.isCancelled,
+              runs[id]?.state.isTerminal == false else { return nil }
         guard let arbiter else { return [:] }  // 无裁决者=无冲突策略,默认跳过全部由节点处理
         commit(id) { $0.state = .awaitingConflict }
-        let decisions = await arbiter.arbitrate(operation: id, conflicts: conflicts)
-        commit(id) { if !$0.state.isTerminal { $0.state = .running } }
+
+        // 仅把裁决隔离到可取消的单次等待。即使裁决者迟迟不返回，取消也会结束
+        // next()，迟到的答复只能写到已结束的流。执行位仍由 drive 在节点退出后释放。
+        let (answers, reply) = AsyncStream<[URL: ConflictDecision]>.makeStream()
+        let request = Task {
+            defer { reply.finish() }
+            guard !Task.isCancelled,
+                  let decisions = await arbiter.arbitrate(operation: id, conflicts: conflicts) else { return }
+            reply.yield(decisions)
+        }
+        let decisions = await withTaskCancellationHandler {
+            var iterator = answers.makeAsyncIterator()
+            return await iterator.next()
+        } onCancel: {
+            request.cancel()
+        }
+        guard let decisions, !Task.isCancelled, !task.isCancelled,
+              runs[id]?.state == .awaitingConflict else { return nil }
+        commit(id) { $0.state = .running }
         return decisions
     }
 

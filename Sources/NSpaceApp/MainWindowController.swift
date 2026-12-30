@@ -1,7 +1,6 @@
 import AppKit
 import NSpaceKernel
 import BookmarkStore
-import StashStore
 import SessionStore
 import Frecency
 import TrashLedger
@@ -40,11 +39,10 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
         self.coordinator = FileOpsCoordinator(kernel: kernel, grid: grid)
         self.coordinator.frecencyStore = frecencyStore   // M28：全应用打开/进入记账
         self.coordinator.trashLedger = trashLedger       // 「放回原处」台账（全应用同一实例）
-        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("NSpace")
+        let supportDir = AppDelegate.supportDirectory
         let model = SidebarModel(bookmarkStore: BookmarkStore(directory: supportDir))
         self.sidebar = SidebarViewController(model: model)
-        self.stashShelf = StashShelfController(store: StashStore(directory: supportDir))
+        self.stashShelf = StashShelfController()
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
@@ -71,6 +69,7 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
         stashShelf.coordinator = coordinator
         stashShelf.grid = grid
         sidebar.model.stash = stashShelf
+        sidebar.stashShelfView.attach(stashShelf)
 
         // 手工分栏：sidebar 材质用 NSVisualEffectView 包裹；宽度/折叠自管持久化
         mainSplit.isVertical = true
@@ -211,6 +210,8 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+        stashShelf.stop()
+        sidebar.model.stash = nil
         sidebar.model.stop()
     }
 
@@ -332,6 +333,44 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
         grid.activePane.toggleFilterBar(sender)
     }
 
+    @objc func browseArchive(_ sender: Any?) {
+        ArchiveBrowserController.present(selection: grid.activePane.currentSelectedItems(), in: window)
+    }
+
+    @objc func showQuickLaunch(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil else { return }
+        QuickLaunchPanelController.shared.show(for: self, records: Preferences.quickLaunchItems,
+                                               workspaceID: \.workspaceID) { records in
+            try Self.saveQuickLaunch(records, replacing: Preferences.quickLaunchItems,
+                                     checkpoint: { (NSApp.delegate as? AppDelegate)?.persistWorkspaceIDs($0) == true },
+                                     save: { Preferences.quickLaunchItems = $0 })
+        }
+    }
+
+    /// 新增或更新工作区引用前验证唯一性。已关闭的条目仍应允许移除或调序。
+    static func saveQuickLaunch(_ records: [[String: String]], replacing previous: [[String: String]],
+                                checkpoint: (Set<UUID>) -> Bool, save: ([[String: String]]) throws -> Void) throws {
+        var seen = Set<UUID>()
+        var changed = Set<UUID>()
+        let existing = Set(previous)
+        for record in records where record["kind"] == "workspace" {
+            guard let raw = record["workspaceID"] else { continue }
+            guard let id = UUID(uuidString: raw), seen.insert(id).inserted else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if !existing.contains(record) { changed.insert(id) }
+        }
+        guard changed.isEmpty || checkpoint(changed) else { throw CocoaError(.fileWriteUnknown) }
+        try save(records)
+    }
+
+    static func workspaceIDs(in records: [[String: String]]) -> Set<UUID> {
+        Set(records.compactMap { record in
+            guard record["kind"] == "workspace" else { return nil }
+            return record["workspaceID"].flatMap(UUID.init(uuidString:))
+        })
+    }
+
     @objc func swapPanes(_ sender: Any?) {
         grid.swapPanes()
         updateTitle(for: grid.activePane.activeTab.browser.current)
@@ -389,7 +428,11 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
     }
 
     func switchWorkspace(to index: Int) {
-        guard (0..<workspaces.count).contains(index), index != workspaces.activeIndex else { return }
+        guard (0..<workspaces.count).contains(index) else { return }
+        guard index != workspaces.activeIndex else {
+            grid.activePane.retryOfflineWorkspace()
+            return
+        }
         snapshotIntoActive()
         workspaces.switchTo(index)
         finishWorkspaceChange()
@@ -442,6 +485,13 @@ final class MainWindowController: NSWindowController, @preconcurrency NSMenuItem
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(browseArchive(_:)) {
+            return window?.attachedSheet == nil && ArchiveBrowserController.canBrowse(grid.activePane.currentSelectedItems())
+        }
+        if item.action == #selector(showFolderSync(_:)) || item.action == #selector(showQuickLaunch(_:)) {
+            guard let window else { return false }
+            return window.attachedSheet == nil
+        }
         if item.action == #selector(switchWorkspaceByNumber(_:)) {
             item.state = item.tag == workspaces.activeIndex ? .on : .off
             return item.tag < workspaces.count

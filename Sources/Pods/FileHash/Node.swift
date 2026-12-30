@@ -5,24 +5,28 @@ import NSpaceContracts
 /// 流式文件校验和计算：单遍 I/O 同步累加 MD5 与 SHA-256，支持协作取消
 public enum FileHasher: FileHashService {
     public static func computeDigests(for url: URL, chunkSize: Int = 1_048_576) async throws -> FileDigestResult {
-        var st = stat()
-        guard lstat(url.path, &st) == 0 else {
-            throw FileHashError(.external, "文件不存在: \(url.lastPathComponent)", path: url.path)
-        }
-        let isDirectory = (st.st_mode & S_IFMT) == S_IFDIR
-        if isDirectory {
-            throw FileHashError(.logic, "无法对文件夹计算校验和", path: url.path)
-        }
+        try await computeDigests(for: url, chunkSize: chunkSize, progress: nil)
+    }
 
+    static func computeDigests(for url: URL, chunkSize: Int,
+                               progress: (@Sendable (Int64) -> Void)?) async throws -> FileDigestResult {
+        try Task.checkCancellation()
         let resolvedChunk = max(4096, chunkSize)
-        return try await Task.detached(priority: .utility) {
-            let handle: FileHandle
-            do {
-                handle = try FileHandle(forReadingFrom: url)
-            } catch {
-                throw FileHashError(.external, "读取失败: \(error.localizedDescription)", path: url.path)
+        let worker = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+            guard url.isFileURL, !url.path.utf8.contains(0) else {
+                throw FileHashError(.logic, "请选择本地文件", path: url.path)
             }
+            let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else {
+                throw FileHashError(.external, "读取失败: \(String(cString: strerror(errno)))", path: url.path)
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? handle.close() }
+            var st = stat()
+            guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+                throw FileHashError(.logic, "只能对普通文件计算校验和", path: url.path)
+            }
 
             var md5 = Insecure.MD5()
             var sha256 = SHA256()
@@ -37,14 +41,22 @@ public enum FileHasher: FileHashService {
                     throw FileHashError(.external, "读取中断: \(error.localizedDescription)", path: url.path)
                 }
                 guard let chunk, !chunk.isEmpty else { break }
+                try Task.checkCancellation()
                 totalBytes += Int64(chunk.count)
                 md5.update(data: chunk)
                 sha256.update(data: chunk)
+                progress?(totalBytes)
             }
 
+            try Task.checkCancellation()
             let md5Hex = md5.finalize().map { String(format: "%02x", $0) }.joined()
             let shaHex = sha256.finalize().map { String(format: "%02x", $0) }.joined()
             return FileDigestResult(md5: md5Hex, sha256: shaHex, byteCount: totalBytes)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 }

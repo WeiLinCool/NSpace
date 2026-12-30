@@ -8,8 +8,6 @@ final class AppearanceSettingsPage: NSObject, SettingsPage {
 
     /// 明暗模式三选一（0=跟随系统 / 1=浅色 / 2=深色）
     private var modeButtons: [NSButton] = []
-    /// 色板按钮（tag=调色板下标；系统项 tag=-1）
-    private var accentButtons: [NSButton] = []
     private let dimValueLabel = NSTextField(labelWithString: "")
 
     func makeView() -> NSView {
@@ -18,7 +16,10 @@ final class AppearanceSettingsPage: NSObject, SettingsPage {
             buildModeRow(),
             NSBox.separatorLine(),
             sectionLabel("settings.appearance.accent"),
-            buildAccentRow(),
+            AccentColorRow(selectedHex: Preferences.accentColorHex) { hex in
+                Preferences.accentColorHex = hex
+                Theme.broadcastChanged()
+            },
             NSBox.separatorLine(),
             buildFontRow(),
             buildHighlightRow(),
@@ -28,7 +29,6 @@ final class AppearanceSettingsPage: NSObject, SettingsPage {
         stack.alignment = .leading
         stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        refreshAccentSelection()
 
         let v = NSView()
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -88,73 +88,6 @@ final class AppearanceSettingsPage: NSObject, SettingsPage {
             default: "system"
         }
         Theme.broadcastChanged()
-    }
-
-    // MARK: 主题色板（8 色 + 系统项）
-
-    private func buildAccentRow() -> NSView {
-        // 系统项（tag=-1）：跟随系统强调色
-        let systemDot = accentDot(color: .controlAccentColor, tag: -1,
-                                  tooltip: L10n.t("accent.system"), showGlyph: true)
-        accentButtons.append(systemDot)
-        var dots: [NSView] = [systemDot]
-        for (i, c) in Theme.accentPalette.enumerated() {
-            let dot = accentDot(color: NSColor(hex: c.hex) ?? .controlAccentColor, tag: i,
-                                tooltip: L10n.t(c.nameKey), showGlyph: false)
-            accentButtons.append(dot)
-            dots.append(dot)
-        }
-        let row = NSStackView(views: dots)
-        row.orientation = .horizontal
-        row.spacing = 8
-        return row
-    }
-
-    /// 单个色点：无边框圆形按钮，选中态加白/灰描边环
-    private func accentDot(color: NSColor, tag: Int, tooltip: String, showGlyph: Bool) -> NSButton {
-        let b = NSButton()
-        b.title = ""
-        b.tag = tag
-        b.toolTip = tooltip
-        b.isBordered = false
-        b.wantsLayer = true
-        b.target = self
-        b.action = #selector(accentChanged(_:))
-        b.layer?.cornerRadius = 8
-        b.layer?.backgroundColor = color.cgColor
-        b.layer?.borderColor = NSColor.controlBackgroundColor.cgColor
-        if showGlyph {
-            // 系统项加一枚小圆点符号，区别于纯色
-            b.image = NSImage(systemSymbolName: "circle.dashed",
-                              accessibilityDescription: tooltip)
-            b.imagePosition = .imageOnly
-            b.contentTintColor = .white
-        }
-        NSLayoutConstraint.activate([
-            b.widthAnchor.constraint(equalToConstant: 16),
-            b.heightAnchor.constraint(equalToConstant: 16),
-        ])
-        return b
-    }
-
-    @objc private func accentChanged(_ sender: NSButton) {
-        Preferences.accentColorHex = sender.tag < 0 ? nil : Theme.accentPalette[sender.tag].hex
-        refreshAccentSelection()
-        Theme.broadcastChanged()
-    }
-
-    /// 刷新色板选中环（匹配当前偏好）
-    private func refreshAccentSelection() {
-        let selectedTag: Int
-        if let hex = Preferences.accentColorHex,
-           let idx = Theme.accentPalette.firstIndex(where: { $0.hex.caseInsensitiveCompare(hex) == .orderedSame }) {
-            selectedTag = idx
-        } else {
-            selectedTag = -1
-        }
-        for b in accentButtons {
-            b.layer?.borderWidth = b.tag == selectedTag ? 2 : 0
-        }
     }
 
     // MARK: 列表字号（11-14 popup）
@@ -225,5 +158,92 @@ final class AppearanceSettingsPage: NSObject, SettingsPage {
 
     private func updateDimValueLabel() {
         dimValueLabel.stringValue = "\(Int((Preferences.inactivePaneDimming * 100).rounded()))%"
+    }
+}
+
+/// 系统项 tag = -1，其余 tag 对应调色板下标。外观和辅助功能共用同一个选择。
+@MainActor
+final class AccentColorRow: NSStackView {
+    /// SF Symbol 的对齐边距会把 16 点的圆形背景纵向拉长，色点始终按完整 frame 布局。
+    private final class Dot: SettingsIconButton {
+        override var alignmentRectInsets: NSEdgeInsets { .init() }
+    }
+
+    private let onChange: (String?) -> Void
+
+    init(selectedHex: String?, bundle: Bundle = .main, onChange: @escaping (String?) -> Void) {
+        self.onChange = onChange
+        super.init(frame: .zero)
+        orientation = .horizontal
+        spacing = 8
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioGroup)
+        setAccessibilityLabel(NSLocalizedString("settings.appearance.accent", bundle: bundle, comment: ""))
+        addDot(.controlAccentColor, tag: -1, name: NSLocalizedString("accent.system", bundle: bundle, comment: ""))
+        for (index, color) in Theme.accentPalette.enumerated() {
+            addDot(NSColor(hex: color.hex) ?? .controlAccentColor, tag: index,
+                   name: NSLocalizedString(color.nameKey, bundle: bundle, comment: ""))
+        }
+        let selected = selectedHex.flatMap { hex in
+            Theme.accentPalette.firstIndex { $0.hex.caseInsensitiveCompare(hex) == .orderedSame }
+        }
+        select(tag: selected ?? -1)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func addDot(_ color: NSColor, tag: Int, name: String) {
+        let b = Dot()
+        b.title = ""
+        b.tag = tag
+        b.toolTip = name
+        b.isBordered = false
+        b.imagePosition = .imageOnly
+        b.wantsLayer = true
+        b.target = self
+        b.action = #selector(accentChanged(_:))
+        b.layer?.cornerRadius = 8
+        b.layer?.backgroundColor = color.cgColor
+        b.layer?.borderColor = NSColor.controlBackgroundColor.cgColor
+        b.contentTintColor = (color.usingColorSpace(.genericGray)?.whiteComponent ?? 0) > 0.6 ? .black : .white
+        b.setAccessibilityElement(true)
+        b.setAccessibilityRole(.radioButton)
+        b.setAccessibilityLabel(name)
+        b.setAccessibilityHelp(name)
+        NSLayoutConstraint.activate([
+            b.widthAnchor.constraint(equalToConstant: 16),
+            b.heightAnchor.constraint(equalToConstant: 16),
+        ])
+        addArrangedSubview(b)
+    }
+
+    @objc private func accentChanged(_ sender: NSButton) {
+        let previous = accessibilityValue() as? NSButton
+        select(tag: sender.tag)
+        onChange(sender.tag < 0 ? nil : Theme.accentPalette[sender.tag].hex)
+        guard previous !== sender else { return }
+        if let previous { NSAccessibility.post(element: previous, notification: .valueChanged) }
+        NSAccessibility.post(element: sender, notification: .valueChanged)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+    }
+
+    private func select(tag: Int) {
+        for case let b as NSButton in arrangedSubviews {
+            let selected = b.tag == tag
+            b.state = selected ? .on : .off
+            b.layer?.borderWidth = selected ? 2 : 0
+            // 保留系统项的圆形标记。勾号让选中项在灰度下也可辨认。
+            if selected {
+                let symbol = b.tag < 0 ? "checkmark.circle" : "checkmark"
+                b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: b.toolTip)?
+                    .withSymbolConfiguration(.init(pointSize: 9, weight: .bold))
+            } else {
+                b.image = b.tag < 0 ? NSImage(systemSymbolName: "circle.dashed", accessibilityDescription: b.toolTip) : nil
+            }
+            b.setAccessibilitySelected(selected)
+            b.setAccessibilityValue(NSNumber(value: selected))
+            if selected { setAccessibilityValue(b) }
+        }
     }
 }

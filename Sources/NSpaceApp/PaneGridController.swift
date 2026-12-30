@@ -128,7 +128,7 @@ final class PaneGridController: NSViewController {
                 if !self.restoringTabs, pane === self.activePane { self.onActiveStatusChange?() }
             }
             if tabGroups.indices.contains(index) {
-                pane.restoreSession(tabGroups[index].activeState)
+                pane.restoreSession(tabGroups[index].activeState, workspaceID: tabGroups[index].activeID)
             } else {
                 tabGroups.append(WorkspaceManager(initial: pane.sessionPane()))
             }
@@ -225,9 +225,39 @@ final class PaneGridController: NSViewController {
 
     // MARK: 焦点协调
 
+    private weak var fileMenuOwner: (any FilePaneContent)?
+
+    /// 只跟踪当前文件菜单。构建菜单不移焦；Esc 也会结束跟踪，但不会派发 action。
+    fileprivate func trackFileMenu(_ menu: NSMenu, from owner: any FilePaneContent) {
+        fileMenuOwner = owner
+        let center = NotificationCenter.default
+        for name in [NSMenu.willSendActionNotification, NSMenu.didEndTrackingNotification] {
+            center.removeObserver(self, name: name, object: nil)
+            center.addObserver(self, selector: #selector(focusFileMenuOwner(_:)), name: name, object: menu)
+        }
+    }
+
+    @objc private func focusFileMenuOwner(_ note: Notification) {
+        // 两个回调只处理先到的一次，避免命令已打开编辑框或面板后再抢焦点。
+        guard let owner = fileMenuOwner else { return }
+        fileMenuOwner = nil
+        guard let window = viewIfLoaded?.window, window.attachedSheet == nil, !restoringTabs,
+              owner.viewIfLoaded?.window === window, owner.parent === activePane,
+              !owner.isEditingName else { return }
+        // 图标只读名称也借用 field editor；地址栏、重命名和其他文字编辑仍归原控件。
+        if let text = window.firstResponder as? NSText, !FileIconItem.isReadOnlyNameEditor(text) { return }
+        let target = activePane.focusTarget
+        guard target.window === window, window.firstResponder !== target else { return }
+        window.makeFirstResponder(target)
+    }
+
     func setActivePane(_ index: Int, focusContent: Bool = true) {
         guard index < layout.paneCount else { return }
         let sameAsActive = (index == activePaneIndex)
+        // 右击可只换活动窗格而暂不换第一响应者。此时旧侧待执行的单击也必须失效。
+        if !sameAsActive {
+            (viewIfLoaded?.window?.firstResponder as? any SingleClickRenameView)?.pendingRename.cancel()
+        }
         activePaneIndex = index
         refreshActiveHighlight()                         // 幂等且廉价：多窗格 restore/首布局着色须恒执行
         if focusContent,
@@ -317,7 +347,8 @@ final class PaneGridController: NSViewController {
         let state = activeWorkspaces.activeState
         let history = activeWorkspaces.activeHistory
         restoringTabs = true
-        if pane.sessionPane() != state { pane.restoreSession(state) }
+        // 快照不含筛选与选区。即使目录、排序等完全相同，换标签也要拆掉旧的命令目标。
+        pane.restoreSession(state, workspaceID: activeWorkspaces.activeID)
         restoringTabs = false
         // 前后退栈恢复后，refreshChrome 再统一上报当前位置。
         pane.restoreBrowserHistory(back: history.back, forward: history.forward)
@@ -355,7 +386,7 @@ final class PaneGridController: NSViewController {
         }
         for (i, pane) in pool.enumerated() {
             let state = tabGroups[i].activeState
-            if pane.sessionPane() != state { pane.restoreSession(state) }
+            pane.restoreSession(state, workspaceID: tabGroups[i].activeID)
         }
         setActivePane(min(max(0, window.activePaneIndex), layout.paneCount - 1))
         restoringTabs = false
@@ -368,6 +399,14 @@ final class PaneGridController: NSViewController {
     @objc func applyLayout(_ sender: NSMenuItem) {
         guard let layout = PaneLayout(rawValue: sender.tag) else { return }
         apply(layout: layout)
+    }
+}
+
+extension FilePaneContent {
+    /// 复用三视图已经按右击选区生成的菜单，不重算目标或选区。
+    func trackFileMenuFocus(_ menu: NSMenu) -> NSMenu {
+        (parent?.parent as? PaneGridController)?.trackFileMenu(menu, from: self)
+        return menu
     }
 }
 

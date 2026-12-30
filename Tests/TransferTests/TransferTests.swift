@@ -7,7 +7,7 @@ import NSpaceContracts
 @Suite struct TransferTests {
     static func tempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nspace-tr-\(UUID().uuidString)")
+            .appendingPathComponent("nspace-uitest-transfer-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
@@ -99,9 +99,14 @@ import NSpaceContracts
             context: ctx)
         #expect(try Data(contentsOf: dst.appendingPathComponent("f.txt")) == Data("old".utf8))
         #expect(receipt.filesDone == 0)
+        #expect(receipt.transferredItems.isEmpty)
+        #expect(receipt.createdURLs.isEmpty)
+        #expect(receipt.skippedSources == [src.appendingPathComponent("f.txt")])
+        #expect(receipt.failures.isEmpty)
     }
 
-    @Test func conflictMergeUnionsFolders() async throws {
+    @Test(arguments: [OperationSpec.Kind.copy, .move])
+    func conflictMergeUnionsFolders(kind: OperationSpec.Kind) async throws {
         let src = try Self.tempDir(), dst = try Self.tempDir()
         defer { try? FileManager.default.removeItem(at: src); try? FileManager.default.removeItem(at: dst) }
         try FileManager.default.createDirectory(at: src.appendingPathComponent("d"), withIntermediateDirectories: true)
@@ -113,9 +118,11 @@ import NSpaceContracts
         let ctx = Self.makeContext { c in
             Dictionary(uniqueKeysWithValues: c.map { ($0.source, ConflictDecision.mergeFolders) })
         }
-        _ = try await TransferNode().execute(
-            OperationSpec(kind: .copy, sources: [src.appendingPathComponent("d")], destination: dst),
+        let receipt = try await TransferNode().execute(
+            OperationSpec(kind: kind, sources: [src.appendingPathComponent("d")], destination: dst),
             context: ctx)
+        #expect(receipt.transferredItems.map(\.merged) == [true])
+        #expect(FileManager.default.fileExists(atPath: src.appendingPathComponent("d").path) == (kind == .copy))
         // 并集 + 同名源覆盖（契约承诺）
         #expect(try Data(contentsOf: dst.appendingPathComponent("d/s.txt")) == Data("fromSrc".utf8))
         #expect(try Data(contentsOf: dst.appendingPathComponent("d/t.txt")) == Data("fromDst".utf8))
@@ -148,10 +155,11 @@ import NSpaceContracts
         let ctx = Self.makeContext { c in
             Dictionary(uniqueKeysWithValues: c.map { ($0.source, ConflictDecision.rename("custom.txt")) })
         }
-        _ = try await TransferNode().execute(
+        let receipt = try await TransferNode().execute(
             OperationSpec(kind: .copy, sources: [src.appendingPathComponent("f.txt")], destination: dst),
             context: ctx)
         // 撞名不覆盖：既有 custom.txt 原封不动，新副本落到 "custom 2.txt"
+        #expect(receipt.transferredItems.map(\.destination) == [dst.appendingPathComponent("custom 2.txt")])
         #expect(try Data(contentsOf: dst.appendingPathComponent("custom.txt")) == Data("taken".utf8))
         #expect(try Data(contentsOf: dst.appendingPathComponent("custom 2.txt")) == Data("new".utf8))
     }
@@ -273,9 +281,11 @@ import NSpaceContracts
             Issue.record("duplicate 不应触发冲突裁决")
             return nil
         }
-        _ = try await TransferNode().execute(
+        let receipt = try await TransferNode().execute(
             OperationSpec(kind: .duplicate, sources: [src.appendingPathComponent("f.txt")]),
             context: ctx)
+        #expect(receipt.transferredItems == [TransferredItem(source: src.appendingPathComponent("f.txt"),
+                                                            destination: src.appendingPathComponent("f 2.txt"))])
         #expect(try Data(contentsOf: src.appendingPathComponent("f 2.txt")) == Data("dup".utf8))
     }
 

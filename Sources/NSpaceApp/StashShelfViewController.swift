@@ -29,7 +29,9 @@ enum StashAction {
 /// 构造 OperationSpec 交内核（BG-1：本层零写型文件 API）。行呈现在侧边栏"暂存架"分组。
 @MainActor
 final class StashShelfController {
-    let store: StashStore
+    private let session: StashSession
+    private var observation: Task<Void, Never>?
+    var store: StashStore { session.store }
     /// 内存投影（侧边栏据此建行；权威状态在 StashStore actor）
     private(set) var items: [StashItem] = []
 
@@ -41,39 +43,63 @@ final class StashShelfController {
     weak var coordinator: FileOpsCoordinator?
     weak var grid: PaneGridController?
 
-    init(store: StashStore) {
-        self.store = store
+    init(session: StashSession = .application) {
+        self.session = session
+    }
+
+    convenience init(store: StashStore) {
+        self.init(session: StashSession(store: store))
     }
 
     func start() {
-        Task { await refresh() }
+        guard observation == nil else { return }
+        observation = Task { [weak self, store] in
+            for await snapshot in await store.snapshots() {
+                guard !Task.isCancelled, let self else { return }
+                items = snapshot
+                onChange?()
+            }
+        }
     }
+
+    func stop() {
+        observation?.cancel()
+        observation = nil
+    }
+
+    deinit { observation?.cancel() }
 
     // MARK: 增删清（全部经 StashStore actor 串行提交）
 
     func add(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
-        Task {
-            do {
-                try await store.add(urls)
-                Toast.show(L10n.f("toast.stashed", urls.count), in: grid?.view.window)
-            } catch { onError?(error.localizedDescription) }
-            await refresh()
+        submit({ try await $0.add(urls).count }) { [weak self] count in
+            guard count > 0 else { return }
+            Toast.show(L10n.f("toast.stashed", count), in: self?.grid?.view.window)
         }
     }
 
     func remove(ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        Task {
-            do { try await store.remove(ids: ids) } catch { onError?(error.localizedDescription) }
-            await refresh()
-        }
+        submit { try await $0.remove(ids: ids) }
     }
 
     func clearAll() {
-        Task {
-            do { try await store.clear() } catch { onError?(error.localizedDescription) }
-            await refresh()
+        submit { try await $0.clear() }
+    }
+
+    func reorder(ids: [UUID]) {
+        submit { try await $0.reorder(ids: ids) }
+    }
+
+    private func submit<Value: Sendable>(_ command: @escaping @Sendable (StashStore) async throws -> Value,
+                                         success: @escaping (Value) -> Void = { _ in }) {
+        session.submit(command) { [weak self] result in
+            guard let self, observation != nil else { return }
+            switch result {
+            case .success(let value): success(value)
+            case .failure(let error): onError?((error as? StashError)?.localizedDescription ?? error.localizedDescription)
+            }
         }
     }
 
@@ -110,12 +136,5 @@ final class StashShelfController {
             return
         }
         service.perform(withItems: urls)
-    }
-
-    // MARK: 私有
-
-    private func refresh() async {
-        items = await store.all()
-        onChange?()
     }
 }

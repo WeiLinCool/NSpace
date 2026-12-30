@@ -1,0 +1,9 @@
+"sync.selected" = "已选 %ld 项";
+"sync.directoryWarnings" = "目录警告 %ld 项";
+"sync.verifying" = "已处理 %ld / %ld 项 · 正在核验已替换的文件，取消将停止后续项 · %@";
+"sync.recoveryItem" = "暂存或原件，已跳过";
+"sync.parentWarning" = "自动创建的父目录警告 · %@";
+"sync.metadataFailed" = "目录已创建，未能恢复目录属性。请检查权限和时间。";
+"sync.unfinishedDirectory" = "已保留新建目录，子项未处理完，尚未恢复目录属性。";
+"sync.stagingRetained" = "暂存项未能清理，内容可能不完整。请核对以下位置。";
+"sync.stagingUnverified" = "无法确认暂存项的位置或身份。请检查以下路径，不要直接删除。";

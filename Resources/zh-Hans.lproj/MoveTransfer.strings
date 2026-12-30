@@ -1,0 +1,4 @@
+"transfer.moveResult" = "已移动 %ld 项 · 跳过 %ld 项 · 失败 %ld 项";
+"transfer.copyResult" = "已复制 %ld 项 · 跳过 %ld 项 · 失败 %ld 项";
+"transfer.moveChanged" = "项目已变更或目标已被占用，未覆盖任何文件。";
+"transfer.moveIncomplete" = "已移动 %ld 项，共 %ld 项。请检查其余项目。";

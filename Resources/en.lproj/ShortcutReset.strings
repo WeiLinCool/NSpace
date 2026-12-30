@@ -1,0 +1,3 @@
+"label" = "Reset shortcut for “%@”";
+"help" = "Restore the default keyboard shortcut for “%@”.";
+"tabCycle" = "%@ (Tab cycle)";

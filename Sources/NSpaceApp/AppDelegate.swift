@@ -16,8 +16,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 冲突裁决面板（内核唯一 arbiter）——强持有，内核只存弱语义引用
     private let conflictSheet = ConflictSheet()
     private var windowControllers: [MainWindowController] = []
+    private(set) lazy var desktopController: DesktopController = {
+        let controller = DesktopController(directory: {
+            ProcessInfo.processInfo.environment["NSPACE_UITEST"] == nil
+                ? .desktopDirectory : AppDelegate.supportDirectory.appendingPathComponent("Desktop", isDirectory: true)
+        }, coordinator: { [weak self] in
+            self?.activeMainWindowController()?.coordinator
+        }, openInNSpace: { [weak self] directory, selection in
+            guard let self else { return }
+            if let wc = activeMainWindowController(), wc.window?.attachedSheet == nil {
+                wc.openWorkspaceTab(at: directory, allowEvictingOldest: false)
+                if let selection { wc.grid.activePane.reveal(selection) }
+                wc.window?.makeKeyAndOrderFront(nil)
+            } else {
+                openWindow(at: directory, selecting: selection)
+            }
+        })
+        controller.onEnabledChange = { Preferences.desktopEnabled = $0 }
+        return controller
+    }()
     /// 会话快照唯一 Commit Owner（M11）
     let sessionStore = SessionStore(directory: AppDelegate.supportDirectory)
+    private lazy var sessionPersistence = WorkspaceSessionPersistence(store: sessionStore)
     /// 使用习惯学习（M28）：全应用打开/进入记账 → 聚焦搜索按 frecency 排序。单一实例，注入到各窗口 coordinator 与搜索面板。
     let frecencyStore = FrecencyStore(directory: AppDelegate.supportDirectory)
     /// 「放回原处」台账（全应用共享；各窗口 coordinator 注入同一实例）。
@@ -48,13 +68,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.build()
         Theme.applyAppearance()   // 外观：启动即套明暗模式（跟随系统/浅色/深色）
+        ColorRulesBridge.start()
         // M28：使用习惯学习排序——搜索面板共享同一 frecencyStore（全应用记账在各窗口 coordinator）
         SearchPanelController.shared.frecencyStore = frecencyStore
         // I-25 反向直达：Finder 右键"服务 → 用 NSpace 打开"（默认程序被 macOS 27 锁死后的正道）
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
         // M24：全局呼出/隐藏热键（Carbon，无需 AX；偏好外部化，设置-通用可录制）
-        GlobalHotkey.apply()
+        if ProcessInfo.processInfo.environment["NSPACE_UITEST"] == nil { GlobalHotkey.apply() }
         // 组合根（BG-2）：声明式注入 What —— 胶囊节点 + 冲突裁决者 + 进度订阅
         Task { @MainActor in
             await kernel.register(TransferNode(), for: [.copy, .move, .duplicate])
@@ -77,6 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await restoreSessionOrDefault()
             }
             sessionReady = true
+            WorkspaceHotkeys.shared.start(id: \.workspaceID) { [weak delegate = self] in
+                delegate?.windowControllers ?? []
+            }
+            if ProcessInfo.processInfo.environment["NSPACE_UITEST"] == nil, Preferences.desktopEnabled {
+                desktopController.setEnabled(true)
+            }
             flushPendingExternalOpens()   // I-60：补落地恢复期间排队的外部打开（此刻窗口已在）
             NSApp.activate()
             if UISelfTest.isEnabled {
@@ -159,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Dock 点击/重新激活且无可见窗口 → 开新窗（I-21：⌘W 关掉最后一个窗口后必须能回来）
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
+        if !flag || (desktopController.isEnabled && !hasLiveMainWindow) {
             openWindow(at: FileManager.default.homeDirectoryForCurrentUser)
         }
         return true
@@ -170,7 +197,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 主窗口 → 关当前工作区标签（最后一个则关窗，可经 Dock 重开）
     @objc func closeTopmost(_ sender: Any?) {
         guard let target = NSApp.keyWindow ?? NSApp.orderedWindows.first(where: { $0.isVisible }) else { return }
-        if let wc = target.windowController as? MainWindowController {
+        // sheet 展示期间 keyWindow 可能仍为父窗。归档面板没有系统关闭钮，
+        // 仅 orderOut 会让主窗口继续被不可见的 sheet 阻塞。
+        let front = target.attachedSheet ?? target
+        if let parent = front.sheetParent, front.contentViewController is ArchiveBrowserController {
+            guard front.attachedSheet == nil else { return }
+            parent.endSheet(front, returnCode: .cancel)
+        } else if front !== target, front.styleMask.contains(.closable) {
+            front.performClose(sender)
+        } else if let wc = target.windowController as? MainWindowController {
             wc.closeActiveWorkspace(sender)
         } else if target.styleMask.contains(.closable) {
             target.performClose(sender)
@@ -295,11 +330,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowControllers.append(wc)
         wc.window?.delegate = self
         if orderFront { wc.showWindow(nil) }
+        if sessionReady { WorkspaceHotkeys.shared.sync() }
         return wc
     }
 
     @objc func showSettings(_ sender: Any?) {
         SettingsWindowController.shared.showWindow(sender)
+    }
+
+    @objc func showRemoteLocations(_ sender: Any?) {
+        RemoteLocationsWindowController.shared.show()
     }
 
     /// 完全磁盘访问自动引导：未授权且未勾"不再提示" → 在主窗口上弹一次说明 sheet。
@@ -337,10 +377,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openWindow(at: FileManager.default.homeDirectoryForCurrentUser)
             return
         }
-        guard let snapshot = await sessionStore.load(), !snapshot.windows.isEmpty else {
+        guard var snapshot = await sessionStore.load(), !snapshot.windows.isEmpty else {
             openWindow(at: FileManager.default.homeDirectoryForCurrentUser)
             return
         }
+        WorkspaceHotkeys.shared.rejectAmbiguousIDs(snapshot.repairWorkspaceIDs())
         // 每个保存的"窗口"= 一组工作区（M17）：各成独立 OS 窗口，工作区数组自管恢复
         var first: MainWindowController?
         for ws in snapshot.windows {
@@ -376,29 +417,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openFileURLs(queued)
     }
 
+    private func currentSession() -> SessionSnapshot {
+        SessionSnapshot(windows: windowControllers.compactMap { wc in
+            wc.window != nil ? wc.workspaceSnapshot() : nil
+        })
+    }
+
+    func persistWorkspaceIDs(_ ids: Set<UUID>) -> Bool {
+        guard sessionReady, !ids.contains(where: WorkspaceHotkeys.shared.isAmbiguous) else { return false }
+        return sessionPersistence.checkpoint(currentSession(), referencing: ids)
+    }
+
     /// 状态变化落盘请求（位置/布局/工作区变化处调用；SessionStore 内部 1s 防抖合并）
     func noteStateChanged() {
         guard sessionReady else { return }
-        let snapshot = SessionSnapshot(windows: windowControllers.compactMap { wc in
-            wc.window != nil ? wc.workspaceSnapshot() : nil
-        })
-        guard !snapshot.windows.isEmpty else { return }
-        Task { await sessionStore.save(snapshot) }
+        let snapshot = currentSession()
+        WorkspaceHotkeys.shared.sync(snapshot.windows)
+        sessionPersistence.save(snapshot)
     }
 
     /// 退出前强制落盘（同步等待 ≤1s；防抖中的快照不丢）
     func applicationWillTerminate(_ notification: Notification) {
-        let snapshot = SessionSnapshot(windows: windowControllers.compactMap { wc in
-            wc.window != nil ? wc.workspaceSnapshot() : nil
-        })
-        let store = sessionStore
-        let done = DispatchSemaphore(value: 0)
-        Task.detached {
-            if !snapshot.windows.isEmpty { await store.save(snapshot) }
-            await store.flush()
-            done.signal()
-        }
-        _ = done.wait(timeout: .now() + 1)
+        // 复用关窗路径取消传输并清空凭据。未使用过远程位置时不创建窗口。
+        NSApp.windows.first { $0.windowController is RemoteLocationsWindowController }?.close()
+        desktopController.shutdown()
+        let snapshot = currentSession()
+        WorkspaceHotkeys.shared.sync(snapshot.windows)
+        GlobalHotkey.unregister()
+        StashSession.application.flush()
+        sessionPersistence.flush(snapshot)
         // 强制刷偏好落盘：更新流程 openApplication+terminate 会尽快杀本进程，
         // 保证窗口尺寸/侧栏宽/列显隐等最后写入在被杀前已持久（cfprefsd 未及异步落盘的兜底）
         UserDefaults.standard.synchronize()
@@ -409,6 +456,12 @@ extension AppDelegate: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if let wc = windowControllers.first(where: { $0.window === window }) {
+            // 视图模式、隐藏文件等变更未必触发导航。先同步最终状态，再移除所有者，
+            // 这样能区分整窗关闭与单独删标签。最后一窗还要保留完整的重启快照。
+            if WorkspaceHotkeys.shared.hasBinding(in: ObjectIdentifier(wc)) {
+                if windowControllers.count == 1 { noteStateChanged() }
+                else { WorkspaceHotkeys.shared.sync() }
+            }
             wc.teardown()
         }
         windowControllers.removeAll { $0.window === window }

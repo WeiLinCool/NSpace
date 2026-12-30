@@ -7,30 +7,44 @@ public struct TransferNode: OperationNode {
 
     public func execute(_ spec: OperationSpec, context: NodeContext) async throws -> OperationReceipt {
         let started = Date()
-        let plan = try makePlan(spec)
+        var plan = TransferPlan(mode: spec.kind == .move ? .move : .copy)
+        var items: [TransferredItem] = []
+        var done = ScanTotals()
+        var wasCancelled = false
+        do {
+            try makePlan(spec, plan: &plan)
+            context.report(.scanTotals(files: plan.totals.files, bytes: plan.totals.bytes))
+            try await resolveConflicts(plan: &plan, context: context)
 
-        // 微步 1：预扫描总量（进度分母）
-        let scan = try preScan(sources: plan.entries.map(\.source))
-        context.report(.scanTotals(files: scan.total.files, bytes: scan.total.bytes))
-
-        // 微步 2：冲突检测 + 挂起裁决
-        let resolved = try await resolveConflicts(plan: plan, context: context)
-
-        // 微步 3：逐文件传输（协作式取消经 CancelFlag 透传进 copyfile 回调）
-        let flag = CancelFlag()
-        let progress = ProgressAggregator(report: context.report)
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            for entry in resolved {
-                try await transferEntry(entry, mode: plan.mode, flag: flag, progress: progress,
-                                        entryTotals: scan.perSource[entry.source] ?? ScanTotals())
+            let flag = CancelFlag()
+            try await withTaskCancellationHandler {
+                for entry in plan.entries {
+                    try Task.checkCancellation()
+                    // 暂存进度只在顶层项交付后计入凭证。
+                    let progress = ProgressAggregator(completed: done, report: context.report)
+                    do {
+                        try await transferEntry(entry, mode: plan.mode, flag: flag, progress: progress,
+                                                validateSource: spec.validateSource)
+                        items.append(TransferredItem(source: entry.source, destination: entry.destination,
+                                                     merged: entry.merge))
+                        done = progress.snapshot()
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        plan.failures.append(transferFailure(error, source: entry.source))
+                    }
+                }
+            } onCancel: {
+                flag.set()
             }
-            return OperationReceipt(id: context.operationID,
-                                    filesDone: progress.snapshotFiles(),
-                                    bytesDone: progress.snapshotBytes(),
-                                    duration: Date().timeIntervalSince(started))
-        } onCancel: {
-            flag.set()
+        } catch is CancellationError {
+            guard !items.isEmpty || !plan.failures.isEmpty else { throw CancellationError() }
+            wasCancelled = true
         }
+        return OperationReceipt(id: context.operationID, filesDone: done.files, bytesDone: done.bytes,
+                                duration: Date().timeIntervalSince(started),
+                                createdURLs: items.map(\.destination), failures: plan.failures,
+                                transferredItems: items, skippedSources: plan.skippedSources,
+                                wasCancelled: wasCancelled)
     }
 }

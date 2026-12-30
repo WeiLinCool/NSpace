@@ -1,22 +1,24 @@
 import AppKit
 
-/// 设置窗口（⌘,）三页签：通用（外部化默认配置）/ 快捷键（注册表可录制）/ 替代 Finder。
+/// 设置窗口（⌘,）：通用、快捷键、插件页和替代 Finder。
 /// 原则：所有可配置项集中于此（Preferences/KeyBindings 外部化，零硬编码散落）。
 @MainActor
 final class SettingsWindowController: NSWindowController {
-    static let shared = SettingsWindowController()
+    static let shared = SettingsWindowController(pages: SettingsPages.extraPages)
 
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
 
-    private init() {
+    init(pages: [any SettingsPage]) {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 480),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered, defer: false)
+        window.contentMinSize = NSSize(width: 720, height: 520)
         window.title = L10n.t("settings.title")
         window.center()
         super.init(window: window)
-        buildUI()
+        buildUI(pages: pages)
+        window.delegate = self
     }
 
     @available(*, unavailable)
@@ -25,9 +27,11 @@ final class SettingsWindowController: NSWindowController {
     private let searchField = NSSearchField()
     private let resultsTable = NSTableView()
     private let resultsScroll = NSScrollView()
+    private let noResults = NSTextField(labelWithString: L10n.t("search.empty"))
     private var resultsHeight: NSLayoutConstraint!
     private weak var tabsRef: NSTabView?
     private var searchIndex: [SettingsSearch.Hit] = []
+    private var currentQuery = ""
     private var hits: [SettingsSearch.Hit] = []
 
     override func showWindow(_ sender: Any?) {
@@ -37,7 +41,7 @@ final class SettingsWindowController: NSWindowController {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    private func buildUI() {
+    private func buildUI(pages: [any SettingsPage]) {
         let tabs = NSTabView()
         tabs.translatesAutoresizingMaskIntoConstraints = false
 
@@ -51,10 +55,10 @@ final class SettingsWindowController: NSWindowController {
         keys.view = buildShortcutsTab()
         tabs.addTabViewItem(keys)
 
-        for (i, page) in SettingsPages.extraPages.enumerated() {
+        for (i, page) in pages.enumerated() {
             let item = NSTabViewItem(identifier: "extra\(i)")
             item.label = L10n.t(page.pageTitleKey)
-            item.view = page.makeView()
+            item.view = scrollablePage(page.makeView())
             tabs.addTabViewItem(item)
         }
 
@@ -68,15 +72,17 @@ final class SettingsWindowController: NSWindowController {
         searchField.placeholderString = L10n.t("settings.search.placeholder")
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.target = self
+        searchField.delegate = self
         searchField.action = #selector(searchChanged(_:))
         searchField.sendsSearchStringImmediately = true
         searchField.sendsWholeSearchString = false
 
         resultsTable.headerView = nil
-        resultsTable.rowHeight = 22
         resultsTable.style = .inset
+        resultsTable.rowHeight = 24
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("hit"))
         col.resizingMask = .autoresizingMask
+        col.isEditable = false
         resultsTable.addTableColumn(col)
         resultsTable.dataSource = self
         resultsTable.delegate = self
@@ -87,11 +93,15 @@ final class SettingsWindowController: NSWindowController {
         resultsScroll.borderType = .bezelBorder
         resultsScroll.translatesAutoresizingMaskIntoConstraints = false
         resultsScroll.isHidden = true
+        noResults.textColor = .secondaryLabelColor
+        noResults.translatesAutoresizingMaskIntoConstraints = false
+        noResults.isHidden = true
 
         let content = NSView()
         content.addSubview(searchField)
         content.addSubview(tabs)
         content.addSubview(resultsScroll)
+        content.addSubview(noResults)
         resultsHeight = resultsScroll.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             searchField.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
@@ -102,6 +112,8 @@ final class SettingsWindowController: NSWindowController {
             resultsScroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             resultsScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
             resultsHeight,
+            noResults.leadingAnchor.constraint(equalTo: resultsScroll.leadingAnchor, constant: 4),
+            noResults.centerYAnchor.constraint(equalTo: resultsScroll.centerYAnchor),
 
             tabs.topAnchor.constraint(equalTo: resultsScroll.bottomAnchor, constant: 8),
             tabs.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
@@ -109,6 +121,7 @@ final class SettingsWindowController: NSWindowController {
             tabs.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
         ])
         window?.contentView = content
+        window?.initialFirstResponder = searchField
         // 索引在装配之后建一次（各页 makeView 已经跑过，视图树是完整的）
         searchIndex = SettingsSearch.index(tabs)
     }
@@ -116,17 +129,50 @@ final class SettingsWindowController: NSWindowController {
     // MARK: 设置项搜索
 
     @objc private func searchChanged(_ sender: Any?) {
+        guard searchField.stringValue != currentQuery else { return }
         applySearch(searchField.stringValue)
     }
 
     /// internal：自测直接驱动它，不合成键盘事件
     func applySearch(_ query: String) {
+        currentQuery = query
+        let empty = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         hits = SettingsSearch.matches(query, in: searchIndex)
+        resultsTable.deselectAll(nil)
         resultsTable.reloadData()
-        let show = !hits.isEmpty
-        resultsScroll.isHidden = !show
-        // 高度跟条数走，最多 6 行；0 = 收起（隐藏视图照样占 Auto Layout 的位）
-        resultsHeight.constant = show ? CGFloat(min(hits.count, 6)) * resultsTable.rowHeight + 4 : 0
+        if window?.firstResponder === resultsTable { window?.makeFirstResponder(searchField) }
+        resultsScroll.isHidden = hits.isEmpty
+        noResults.isHidden = empty || !hits.isEmpty
+        // inset 表上下留白和边框也要占位，避免最后一行只露一半。
+        resultsHeight.constant = hits.isEmpty ? (empty ? 0 : 24)
+            : CGFloat(min(hits.count, 6)) * resultsTable.rowHeight + 12
+        if !hits.isEmpty { resultsTable.scrollRowToVisible(0) }
+    }
+
+    private func confirmResult() {
+        jumpToResult(max(0, resultsTable.selectedRow))
+    }
+
+    private func cancelSearch() {
+        searchField.stringValue = ""
+        applySearch("")
+        window?.makeFirstResponder(searchField)
+    }
+
+    // 仅处理结果表或页面控件沿响应链交还的按键；文本编辑和录制仍由控件优先处理。
+    override func keyDown(with event: NSEvent) {
+        if !hits.isEmpty, let control = window?.firstResponder as? NSControl,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            if control === resultsTable && (event.keyCode == 36 || event.keyCode == 76) {
+                confirmResult()
+                return
+            }
+            if event.keyCode == 53 {
+                cancelSearch()
+                return
+            }
+        }
+        super.keyDown(with: event)
     }
 
     @objc private func resultClicked(_ sender: Any?) {
@@ -137,8 +183,9 @@ final class SettingsWindowController: NSWindowController {
     /// internal：自测直接驱动（切页 + 滚到可见 + 闪高亮）
     @discardableResult
     func jumpToResult(_ row: Int) -> Bool {
-        guard hits.indices.contains(row), let tabs = tabsRef else { return false }
-        SettingsSearch.reveal(hits[row], in: tabs)
+        guard hits.indices.contains(row), !hits[row].view.isHiddenOrHasHiddenAncestor,
+              let tabs = tabsRef else { return false }
+        SettingsSearch.reveal(hits[row], in: tabs, fallback: searchField)
         return true
     }
 
@@ -229,7 +276,8 @@ final class SettingsWindowController: NSWindowController {
         let hotkeyLabel = NSTextField(labelWithString: L10n.t("settings.globalHotkey"))
         hotkeyLabel.font = .systemFont(ofSize: 12)
         hotkeyLabel.widthAnchor.constraint(equalToConstant: 152).isActive = true
-        let hotkeyRecorder = GlobalHotkeyRecorderButton()
+        let hotkeyRecorder = SystemHotkeyRecorderButton()
+        hotkeyRecorder.setAccessibilityLabel(hotkeyLabel.stringValue)
         let hotkeyRow = NSStackView(views: [hotkeyLabel, hotkeyRecorder])
         hotkeyRow.orientation = .horizontal
         hotkeyRow.spacing = 8
@@ -303,6 +351,9 @@ final class SettingsWindowController: NSWindowController {
         stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
 
+        stack.addArrangedSubview(WorkspaceHotkeySettingsView())
+        stack.addArrangedSubview(NSBox.separatorLine())
+
         let hint = NSTextField(wrappingLabelWithString: L10n.t("settings.shortcutHint"))
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .tertiaryLabelColor
@@ -313,42 +364,20 @@ final class SettingsWindowController: NSWindowController {
             label.font = .systemFont(ofSize: 12)
             label.widthAnchor.constraint(equalToConstant: 180).isActive = true
             let recorder = ShortcutRecorderButton(bindingID: entry.id)
-            let reset = NSButton()
-            reset.image = NSImage(systemSymbolName: "arrow.uturn.backward",
-                                  accessibilityDescription: L10n.t("settings.resetKey"))
-            reset.isBordered = false
-            reset.toolTip = L10n.t("settings.resetKey")
-            reset.target = self
-            reset.action = #selector(resetBinding(_:))
-            reset.identifier = .init(entry.id)
+            let reset = SettingsIconButton.shortcutReset(id: entry.id, command: label.stringValue,
+                                                         target: self, action: #selector(resetBinding(_:)))
             let row = NSStackView(views: [label, recorder, reset])
             row.orientation = .horizontal
             row.spacing = 8
             stack.addArrangedSubview(row)
         }
-
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = stack
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
-        ])
-        return scroll
+        return wrap(stack)
     }
 
     @objc private func resetBinding(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         KeyBindings.reset(id)
         KeyBindings.rebuildMenus()
-        // 刷新同排录制钮标题
-        if let row = sender.superview as? NSStackView,
-           let recorder = row.arrangedSubviews.compactMap({ $0 as? ShortcutRecorderButton }).first {
-            recorder.refreshTitle()
-        }
     }
 
     // MARK: 替代 Finder 页（原有内容）
@@ -392,16 +421,29 @@ final class SettingsWindowController: NSWindowController {
         return wrap(stack)
     }
 
-    private func wrap(_ stack: NSStackView) -> NSView {
-        let v = NSView()
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        v.addSubview(stack)
+    /// 插件中的静态表单只有顶部约束，补齐文档高度。已有完整布局的编辑器保留自身滚动。
+    private func scrollablePage(_ page: NSView) -> NSView {
+        guard page.subviews.count == 1, let stack = page.subviews.first as? NSStackView,
+              !page.constraints.contains(where: { $0.firstAttribute == .bottom || $0.secondAttribute == .bottom })
+        else { return page }
+        stack.bottomAnchor.constraint(equalTo: page.bottomAnchor).isActive = true
+        return wrap(page)
+    }
+
+    /// 宽度跟随窗口以便长说明换行，高度由内容决定，结果展开时仍可滚到最后一项。
+    private func wrap(_ document: NSView) -> NSView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: v.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: v.leadingAnchor),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
         ])
-        return v
+        return scroll
     }
 
     private func refreshFinderState() {
@@ -450,128 +492,89 @@ extension NSBox {
     }
 }
 
-/// 快捷键录制钮：点击进入录制态，按下组合键即保存；Esc 取消、⌫ 清空
+/// 与全局热键共用一个录制会话。Carbon 截取已注册的组合键时也会结束本次录制。
 @MainActor
-final class ShortcutRecorderButton: NSButton {
+final class ShortcutRecorderButton: ShortcutRecordingButton {
     let bindingID: String
-    private var monitor: Any?
 
     init(bindingID: String) {
         self.bindingID = bindingID
         super.init(frame: .zero)
-        bezelStyle = .rounded
-        font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        target = self
-        action = #selector(beginRecording)
         widthAnchor.constraint(greaterThanOrEqualToConstant: 90).isActive = true
+        NotificationCenter.default.addObserver(self, selector: #selector(bindingsChanged(_:)),
+                                               name: KeyBindings.didChange, object: nil)
         refreshTitle()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("代码构建 UI，无 xib") }
 
-    func refreshTitle() {
+    override func refreshTitle() {
         title = KeyBindings.display(bindingID)
     }
 
-    @objc private func beginRecording() {
-        guard monitor == nil else { return }
-        title = L10n.t("settings.pressKey")
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
-            defer { self.endRecording() }
-            if event.keyCode == 53 {  // Esc 取消
-                self.refreshTitle()
-                return nil
-            }
-            if event.keyCode == 51 {  // ⌫ 清空（无快捷键）
-                KeyBindings.set(self.bindingID, key: "", mods: [])
-                KeyBindings.rebuildMenus()
-                self.refreshTitle()
-                return nil
-            }
-            guard let chars = event.charactersIgnoringModifiers, !chars.isEmpty else { return nil }
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            KeyBindings.set(self.bindingID, key: chars.lowercased(), mods: mods)
-            KeyBindings.rebuildMenus()
-            self.refreshTitle()
-            return nil
-        }
+    @objc private func bindingsChanged(_ note: Notification) {
+        if !isRecording { refreshTitle() }
     }
 
-    private func endRecording() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
+    override func record(_ event: NSEvent) {
+        let mods = event.modifierFlags.intersection(GlobalHotkeyChord.supported)
+        if event.keyCode == 51 && mods.isEmpty {
+            KeyBindings.set(bindingID, key: "", mods: [])
+        } else {
+            guard let chars = event.charactersIgnoringModifiers, !chars.isEmpty else { cancel(); return }
+            let key = event.keyCode == 51 ? "\u{8}" : chars.lowercased()
+            let candidate = WorkspaceHotkey(mods: mods, code: UInt32(event.keyCode), key: key, display: key)
+            let current = KeyBindings.binding(bindingID)
+            if candidate.matches(key: current.key, mods: current.mods) { cancel(); return }
+            guard !KeyBindings.conflictsWithWorkspaceHotkey(candidate),
+                  !WorkspaceHotkeys.shared.contains(candidate.chord) else { conflict(); return }
+            KeyBindings.set(bindingID, key: key, mods: mods)
         }
+        cancel()
+        KeyBindings.rebuildMenus()
     }
 }
 
+// MARK: - 设置项搜索键盘导航
 
-/// 全局热键录制钮（M24）：记录 keyCode+修饰键（Carbon 需 keyCode）；至少一个修饰键；Esc 取消、⌫ 清除
-@MainActor
-final class GlobalHotkeyRecorderButton: NSButton {
-    private var monitor: Any?
-
-    init() {
-        super.init(frame: .zero)
-        bezelStyle = .rounded
-        font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        target = self
-        action = #selector(beginRecording)
-        widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-        refreshTitle()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("代码构建 UI，无 xib") }
-
-    func refreshTitle() {
-        title = GlobalHotkey.current?.display ?? L10n.t("settings.globalHotkey.unset")
-    }
-
-    @objc private func beginRecording() {
-        guard monitor == nil else { return }
-        title = L10n.t("settings.pressKey")
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
-            defer { self.endRecording() }
-            if event.keyCode == 53 { self.refreshTitle(); return nil }          // Esc 取消
-            if event.keyCode == 51 {                                             // ⌫ 清除
-                GlobalHotkey.clear()
-                self.refreshTitle()
-                return nil
-            }
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            guard !mods.isEmpty else { NSSound.beep(); self.refreshTitle(); return nil }
-            var disp = ""
-            if mods.contains(.control) { disp += "⌃" }
-            if mods.contains(.option) { disp += "⌥" }
-            if mods.contains(.shift) { disp += "⇧" }
-            if mods.contains(.command) { disp += "⌘" }
-            let keyName: String = {
-                switch event.keyCode {
-                case 49: return "Space"
-                case 36: return "↩"
-                case 48: return "⇥"
-                default: return (event.charactersIgnoringModifiers ?? "?").uppercased()
-                }
-            }()
-            GlobalHotkey.set(mods: mods, keyCode: UInt32(event.keyCode), display: disp + keyName)
-            self.refreshTitle()
-            Toast.show(L10n.t("toast.globalHotkeySet"), in: self.window)
-            return nil
-        }
-    }
-
-    private func endRecording() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
+extension SettingsWindowController: NSWindowDelegate {
+    func windowDidResize(_ notification: Notification) {
+        guard !hits.isEmpty, let tabs = tabsRef, let target = window?.firstResponder as? NSControl,
+              target.isDescendant(of: tabs) else { return }
+        window?.contentView?.layoutSubtreeIfNeeded()
+        SettingsSearch.ensureVisible(target)
     }
 }
 
+extension SettingsWindowController: NSSearchFieldDelegate {
+    // 编辑通知同步到达；搜索框稍后重复发来的 action 不能重置刚用方向键选中的行。
+    func controlTextDidChange(_ notification: Notification) {
+        searchChanged(searchField)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard !textView.hasMarkedText() else { return false }
+        switch selector {
+        case #selector(NSResponder.insertTab(_:)):
+            guard !hits.isEmpty else { return false }
+            return window?.makeFirstResponder(resultsTable) == true
+        case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveUp(_:)):
+            guard !hits.isEmpty else { return true }
+            let row = selector == #selector(NSResponder.moveDown(_:)) ? 0 : hits.count - 1
+            window?.makeFirstResponder(resultsTable)
+            resultsTable.selectRowIndexes([row], byExtendingSelection: false)
+            resultsTable.scrollRowToVisible(row)
+        case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            confirmResult()
+        case #selector(NSResponder.cancelOperation(_:)):
+            cancelSearch()
+        default:
+            return false
+        }
+        return true
+    }
+}
 
 // MARK: - 设置项搜索结果表（数据源/委托）
 
@@ -588,7 +591,7 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
                 c.identifier = id
                 let tf = NSTextField(labelWithString: "")
                 tf.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
-                tf.lineBreakMode = .byTruncatingTail
+                tf.lineBreakMode = .byTruncatingMiddle
                 tf.translatesAutoresizingMaskIntoConstraints = false
                 c.addSubview(tf)
                 c.textField = tf
@@ -602,6 +605,7 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
         let h = hits[row]
         // 带上"在哪一页"——只给项名字的话，用户跳过去还得自己找是哪一页
         cell.textField?.stringValue = "\(h.text)  ·  \(h.tabLabel)"
+        cell.toolTip = cell.textField?.stringValue
         return cell
     }
 }

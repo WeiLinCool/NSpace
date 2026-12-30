@@ -50,6 +50,7 @@ private final class SearchPanel: NSPanel {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if mods == .command, event.keyCode == 36 || event.keyCode == 76 {
+            if (firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
             onCommandReturn?()
             return true
         }
@@ -113,6 +114,7 @@ final class SearchPanelController: NSObject {
     static let shared = SearchPanelController()
 
     private let panel: SearchPanel
+    var window: NSWindow { panel }
     private let field = NSTextField()
     private let scopePopup = NSPopUpButton()
     private let spinner = NSProgressIndicator()
@@ -125,13 +127,16 @@ final class SearchPanelController: NSObject {
     /// 结果达上限提示（"仅显示前 N 条，请细化关键词"）——引擎在此上限停两通道，杜绝卡死
     private let truncationLabel = NSTextField(labelWithString: "")
 
-    private let engine = SearchEngine()
+    private let search: @MainActor (SearchRequest) -> AsyncStream<[SearchHit]>
+    private let debounce: @MainActor () async -> Void
+    private let openFile: (URL) -> Void
     /// 全量命中（流式累积）与过滤后展示集
     private var allHits: [SearchHit] = []
     private var hits: [SearchHit] = []
-    private var searchTask: Task<Void, Never>?
-    private var debounceTask: Task<Void, Never>?
-    private var isSearching = false
+    private(set) var searchTask: Task<Void, Never>?
+    private var generation = 0
+    private weak var resultMenu: NSMenu?
+    private(set) var isSearching = false
     /// I-40：局部范围的搜索根（按"离根近者优先"排序用；全局搜索为 nil 保持到达顺序）
     private var searchRoot: URL?
     /// 根的两种前缀表示：原样 + 解析符号链接后——Spotlight 通道回报解析后路径
@@ -157,7 +162,12 @@ final class SearchPanelController: NSObject {
     /// 加入暂存架回调（MainWindowController 经 StashShelfController 注入；nil=不可达则菜单省该项，FG-1）
     private var onStash: (([URL]) -> Void)?
 
-    override private init() {
+    init(search: @escaping @MainActor (SearchRequest) -> AsyncStream<[SearchHit]> = SearchEngine().search,
+         debounce: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) },
+         openFile: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+        self.search = search
+        self.debounce = debounce
+        self.openFile = openFile
         panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: 880, height: 460),
                             styleMask: [.borderless], backing: .buffered, defer: false)
         super.init()
@@ -177,6 +187,11 @@ final class SearchPanelController: NSObject {
         // 失焦（点击面板外部）自动关闭
         NotificationCenter.default.addObserver(self, selector: #selector(panelResignedKey(_:)),
                                                name: NSWindow.didResignKeyNotification, object: panel)
+        // 组字期间 field editor 可只通知选区变化，到上屏才通知 controlTextDidChange。
+        if let editor = panel.fieldEditor(true, for: field) {
+            NotificationCenter.default.addObserver(self, selector: #selector(selectionChanged(_:)),
+                                                   name: NSTextView.didChangeSelectionNotification, object: editor)
+        }
     }
 
     // MARK: 打开 / 关闭
@@ -185,14 +200,20 @@ final class SearchPanelController: NSObject {
     func show(scopeGlobal: Bool, currentDirectory: URL, attachedTo window: NSWindow?,
               onReveal: @escaping (URL) -> Void,
               onStash: (([URL]) -> Void)? = nil) {
-        self.currentDirectory = currentDirectory
-        self.onReveal = onReveal
-        self.onStash = onStash
-        scopePopup.selectItem(at: scopeGlobal ? 0 : 1)
+        configure(scopeGlobal: scopeGlobal, currentDirectory: currentDirectory,
+                  onReveal: onReveal, onStash: onStash)
         position(over: window)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
+    }
+
+    func configure(scopeGlobal: Bool, currentDirectory: URL, onReveal: @escaping (URL) -> Void,
+                   onStash: (([URL]) -> Void)? = nil) {
+        self.currentDirectory = currentDirectory
+        self.onReveal = onReveal
+        self.onStash = onStash
+        scopePopup.selectItem(at: scopeGlobal ? 0 : 1)
         // 带着已有关键词切范围重开 → 立即按新范围重搜
         restartSearch()
     }
@@ -208,10 +229,11 @@ final class SearchPanelController: NSObject {
     }
 
     private func closePanel() {
-        searchTask?.cancel()
-        debounceTask?.cancel()
-        spinner.stopAnimation(nil)
-        isSearching = false
+        guard onReveal != nil else { return }
+        onReveal = nil
+        onStash = nil
+        currentDirectory = nil
+        invalidateSearch()
         panel.orderOut(nil)
     }
 
@@ -221,54 +243,74 @@ final class SearchPanelController: NSObject {
 
     // MARK: 搜索执行（即输即搜，300ms 防抖；流式追加）
 
-    private func scheduleSearch() {
-        debounceTask?.cancel()
-        debounceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            self?.restartSearch()
-        }
+    private var queryText: String {
+        (field.currentEditor()?.string ?? field.stringValue).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func restartSearch() {
+    private var hasMarkedText: Bool {
+        (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
+    }
+
+    private var matchesInput: Bool {
+        onReveal != nil && !hasMarkedText && currentQuery == queryText
+    }
+
+    @objc private func selectionChanged(_ note: Notification) {
+        if hasMarkedText, searchTask != nil || !hits.isEmpty { invalidateSearch() }
+    }
+
+    /// 输入一变，旧行、选中和已生成的菜单同步失效。只延迟新请求，不延迟失效。
+    private func invalidateSearch() {
+        generation &+= 1
         searchTask?.cancel()
+        searchTask = nil
+        resultMenu = nil
+        currentQuery = ""
+        isSearching = false
+        spinner.stopAnimation(nil)
         allHits = []
         hits = []
+        tableView.deselectAll(nil)
         tableView.reloadData()
         emptyLabel.isHidden = true
-        let query = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else {
-            spinner.stopAnimation(nil)
-            isSearching = false
-            return
-        }
+        truncationLabel.isHidden = true
+    }
+
+    private func restartSearch(debounced: Bool = false) {
+        invalidateSearch()
+        guard let currentDirectory, !hasMarkedText else { return }
+        let query = queryText
+        guard !query.isEmpty else { return }
         isSearching = true
         spinner.startAnimation(nil)
         currentQuery = query
         smartSortActive = Preferences.searchSmartSort
         scoreCache = [:]
-        let scope: SearchRequest.Scope = scopePopup.indexOfSelectedItem == 0
-            ? .global
-            : .directory(currentDirectory ?? FileManager.default.homeDirectoryForCurrentUser)
-        setSearchRoot(scopePopup.indexOfSelectedItem == 0
-            ? nil
-            : (currentDirectory ?? FileManager.default.homeDirectoryForCurrentUser))
-        let request = SearchRequest(query: query, scope: scope,
+        let root = scopePopup.indexOfSelectedItem == 0 ? nil : currentDirectory
+        let request = SearchRequest(query: query, scope: root.map(SearchRequest.Scope.directory) ?? .global,
                                     searchNames: nameCheck.state == .on,
                                     searchContents: contentCheck.state == .on,
                                     includeHidden: hiddenCheck.state == .on)
-        searchTask = Task { [weak self] in
-            guard let self else { return }
+        searchTask = Task { [weak self, debounce, generation] in
+            guard !Task.isCancelled else { return }
+            if debounced { await debounce() }
+            guard let self, self.isCurrent(generation) else { return }
             // M28：搜索排序前取一次 frecency 快照（放在流之前 → 首批命中即按习惯排序，期内稳定）
-            self.frecencySnapshot = await self.frecencyStore?.snapshot() ?? [:]
-            guard !Task.isCancelled else { return }
-            for await batch in engine.search(request) {
-                guard !Task.isCancelled else { return }
-                self.appendResults(batch)
+            let snapshot = await frecencyStore?.snapshot() ?? [:]
+            guard isCurrent(generation) else { return }
+            frecencySnapshot = snapshot
+            setSearchRoot(root)
+            for await batch in search(request) {
+                guard isCurrent(generation) else { return }
+                appendResults(batch)
             }
-            guard !Task.isCancelled else { return }
-            self.finishSearch()
+            guard isCurrent(generation) else { return }
+            finishSearch()
         }
+    }
+
+    private func isCurrent(_ generation: Int) -> Bool {
+        !Task.isCancelled && generation == self.generation && matchesInput
     }
 
     private func appendResults(_ batch: [SearchHit]) {
@@ -403,8 +445,7 @@ final class SearchPanelController: NSObject {
     }
 
     private func updateEmptyState() {
-        let query = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        emptyLabel.isHidden = isSearching || hits.isEmpty == false || query.isEmpty
+        emptyLabel.isHidden = isSearching || !hits.isEmpty || currentQuery.isEmpty
     }
 
     private var selectedKindFilter: SearchKindFilter {
@@ -428,6 +469,7 @@ final class SearchPanelController: NSObject {
     @objc private func hiddenChanged(_ sender: Any?) { restartSearch() }
 
     @objc private func kindChanged(_ sender: Any?) {
+        resultMenu = nil
         let filter = selectedKindFilter
         let base = filter == .all ? allHits : allHits.filter { filter.matches($0) }
         // 过滤切换是显式用户动作：单次全排可接受（深度/融合分已缓存，仅比较成本）
@@ -437,9 +479,9 @@ final class SearchPanelController: NSObject {
 
     /// 双击：目录（非包）在当前窗口活动窗格内进入（I-18——不再经 LS 绕一圈弹新窗口）；
     /// 文件/包保持系统默认程序打开
-    @objc private func didDoubleClick(_ sender: Any?) {
-        let row = tableView.clickedRow
-        guard row >= 0, row < hits.count else { return }
+    @objc private func didDoubleClick(_ sender: NSTableView) {
+        let row = sender.clickedRow
+        guard matchesInput, hits.indices.contains(row) else { return }
         openURL(hits[row].url)
     }
 
@@ -447,29 +489,37 @@ final class SearchPanelController: NSObject {
         var isDir: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
         let isPackage = (try? url.resourceValues(forKeys: [.isPackageKey]))?.isPackage ?? false
-        if exists, isDir.boolValue, !isPackage, onReveal != nil {
-            closePanel()
-            onReveal?(url)
+        if exists, isDir.boolValue, !isPackage {
+            reveal(url)
         } else {
             if let store = frecencyStore { Task { await store.record(url) } }   // M28：搜索结果打开=记账
-            NSWorkspace.shared.open(url)
+            openFile(url)
         }
     }
 
     /// 回车 = 在活动窗格导航到所在目录并选中
     private func revealSelection() {
-        let row = tableView.selectedRow >= 0 ? tableView.selectedRow : (hits.isEmpty ? -1 : 0)
-        guard row >= 0, row < hits.count else { NSSound.beep(); return }
-        let url = hits[row].url
+        guard matchesInput else { return }
+        let row = max(0, tableView.selectedRow)
+        guard hits.indices.contains(row) else {
+            // 等待首批时已有 spinner 提示。不要排队提交，避免输入继续变化后意外跳转。
+            if !isSearching { NSSound.beep() }
+            return
+        }
+        reveal(hits[row].url)
+    }
+
+    private func reveal(_ url: URL) {
+        guard let onReveal else { return }
         closePanel()
-        onReveal?(url)
+        onReveal(url)
     }
 
     // MARK: 结果行右键菜单（I-31——按搜索上下文裁剪：持有 hits[URL] 而非 model；无 coordinator 依赖项一律省，FG-1 不留假项）
 
     /// 点击行 → 命中，构造菜单（-1 或越界返回 nil：搜索面板无空白区目录菜单）
     private func buildMenu(clickedRow row: Int) -> NSMenu? {
-        guard row >= 0, row < hits.count else { return nil }
+        guard matchesInput, hits.indices.contains(row) else { return nil }
         return menu(for: hits[row])
     }
 
@@ -477,6 +527,7 @@ final class SearchPanelController: NSObject {
     /// 每项 representedObject 携带该命中 URL；action 目标即本控制器（暴露供 UISelfTest 直接构造断言）。
     func menu(for hit: SearchHit) -> NSMenu {
         let menu = NSMenu()
+        resultMenu = menu
         let url = hit.url
 
         addMenuItem(menu, "menu.open", #selector(openHit(_:)), url: url,
@@ -514,22 +565,27 @@ final class SearchPanelController: NSObject {
         return item
     }
 
+    /// 菜单可能比发起它的查询活得更久，尤其是相同关键词关闭后重开。
+    private func menuURL(_ sender: NSMenuItem) -> URL? {
+        guard matchesInput, let resultMenu, sender.menu === resultMenu else { return nil }
+        return sender.representedObject as? URL
+    }
+
     /// 打开：目录（非包）在 NSpace 内定位进入；文件/包走系统默认程序（与双击同语义）
     @objc private func openHit(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
+        guard let url = menuURL(sender) else { return }
         openURL(url)
     }
 
     /// 在 NSpace 中定位：经 onReveal 链上抛 MainWindowController 导航并选中
     @objc private func revealHit(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        closePanel()
-        onReveal?(url)
+        guard let url = menuURL(sender) else { return }
+        reveal(url)
     }
 
     /// 拷贝路径：写入通用剪贴板（真实效果——NSPasteboard 内容==该路径）
     @objc private func copyHitPath(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
+        guard let url = menuURL(sender) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url.path, forType: .string)
@@ -538,18 +594,20 @@ final class SearchPanelController: NSObject {
 
     /// 加入暂存架：经注入的 onStash（StashShelfController.add）落地
     @objc private func stashHit(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
+        guard let url = menuURL(sender) else { return }
         onStash?([url])
     }
 
     /// 显示简介：支持多选合并简介
     @objc private func getInfoForHit(_ sender: NSMenuItem) {
-        let urls = selectedHitURLs(fallback: sender.representedObject as? URL)
+        guard let url = menuURL(sender) else { return }
+        let urls = selectedHitURLs(fallback: url)
         guard !urls.isEmpty else { return }
         InfoPanel.show(for: urls)
     }
 
     private func selectedHitURLs(fallback: URL? = nil) -> [URL] {
+        guard matchesInput else { return [] }
         let urls = tableView.selectedRowIndexes.compactMap { row -> URL? in
             guard hits.indices.contains(row) else { return nil }
             return hits[row].url
@@ -628,12 +686,9 @@ final class SearchPanelController: NSObject {
 
     /// 重置结果集并注入搜索根（夹具驱动，绕过引擎）
     func uiTestReset(root: URL?) {
-        searchTask?.cancel()
-        debounceTask?.cancel()
+        invalidateSearch()
+        currentQuery = queryText
         setSearchRoot(root)
-        allHits = []
-        hits = []
-        tableView.reloadData()
     }
     /// 走真实 appendResults 链注入一批结果（排序/选中保持逻辑全生效）
     func uiTestAppend(_ batch: [SearchHit]) { appendResults(batch) }
@@ -824,7 +879,7 @@ final class SearchPanelController: NSObject {
 
 extension SearchPanelController: NSTextFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
-        scheduleSearch()
+        restartSearch(debounced: true)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -839,7 +894,7 @@ extension SearchPanelController: NSTextFieldDelegate {
             return true
         case #selector(NSResponder.moveDown(_:)):
             // ↓ 把焦点交给结果表
-            guard !hits.isEmpty else { return true }
+            guard matchesInput, !hits.isEmpty else { return true }
             panel.makeFirstResponder(tableView)
             tableView.selectRowIndexes([0], byExtendingSelection: false)
             tableView.scrollRowToVisible(0)
@@ -856,7 +911,7 @@ extension SearchPanelController: NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { hits.count }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
-        guard hits.indices.contains(row) else { return nil }
+        guard matchesInput, hits.indices.contains(row) else { return nil }
         return hits[row].url as NSURL
     }
 

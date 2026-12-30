@@ -1,0 +1,41 @@
+/* 设置 > 文件着色。页签标题使用主表 settings.tab.colorRules。 */
+"master" = "启用文件着色";
+"priority" = "从上往下，首条匹配的已启用规则生效。名称和扩展名不区分大小写。";
+"empty" = "还没有规则，请在下方添加。";
+"enabled" = "启用此规则";
+"disabled" = "已停用";
+"add" = "新建规则";
+"remove" = "删除所选规则";
+"up" = "提高优先级";
+"down" = "降低优先级";
+"create" = "添加规则";
+"apply" = "应用更改";
+"retry" = "重试";
+"condition" = "匹配条件";
+"color" = "色标颜色";
+"extensionsHint" = "例如 pdf, jpg, tar.gz";
+"typeHint" = "例如 public.png";
+"nameHint" = "输入文件名或文字";
+
+"match.extensions" = "扩展名";
+"match.nameIs" = "名称等于";
+"match.nameContains" = "名称包含";
+"match.nameBegins" = "名称开头是";
+"match.nameEnds" = "名称结尾是";
+"match.typeIdentifier" = "类型标识符";
+"match.file" = "普通文件";
+"match.folder" = "文件夹";
+"match.package" = "应用与软件包";
+"match.symlink" = "符号链接";
+"match.hidden" = "隐藏项目";
+"match.image" = "图片";
+"match.video" = "视频";
+"match.audio" = "音频";
+"match.archive" = "压缩包";
+"match.text" = "文本与代码";
+
+"error.invalidRule" = "请填写有效的匹配内容。多个扩展名用逗号隔开。";
+"error.invalidChange" = "无法应用更改，请取消编辑后重试。";
+"error.unreadable" = "无法读取着色规则，原文件已保留。请检查 color-rules.json 后重试。";
+"error.unsupportedVersion" = "规则由更新版本保存，请更新应用后再编辑。";
+"error.saveFailed" = "更改已生效，但未能保存。请在退出前重试。";

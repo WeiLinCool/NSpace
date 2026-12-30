@@ -14,7 +14,7 @@ import ArchiveEngine
 
 let args = Array(CommandLine.arguments.dropFirst())
 
-func usage() -> Never {
+func usage(exitCode: Int32 = 2) -> Never {
     print("""
     nspace-probe — NSpace 胶囊节点活体探针
     用法:
@@ -23,10 +23,14 @@ func usage() -> Never {
       nspace-probe watch <目录>                    # L-readonly: DirectoryWatch(监听打印信号, 10 秒后退出)
       nspace-probe size <目录>                     # L-readonly: FolderSize(递归大小 + 耗时)
       nspace-probe thumb <文件> [--size 128]       # L-readonly: IconThumb(缩略图像素宽高)
+      nspace-probe sync-compare <左目录> <右目录>             # L-readonly: FolderSyncEngine(递归比较，不执行同步)
+      nspace-probe colors <规则目录> <文件目录>               # L-readonly: ColorRulesEngine(显示匹配的颜色)
+      nspace-probe cloud-list <本地临时夹具目录> [相对子目录]  # L-readonly: RemoteLocations(仅 /tmp 或系统临时目录下的本地夹具)
+      nspace-probe archive-list <本地压缩包> [包内相对目录]    # L-readonly: ArchiveEngine(仅列本层，不解压)
       nspace-probe compress <源…> [--format zip|tar.gz] [--into <目录>]   # L-irreversible: ArchiveEngine(经内核全链路)
       nspace-probe extract <压缩包…> [--into <目录>] [--no-wrapper]        # L-irreversible: ArchiveEngine
     """)
-    exit(2)
+    exit(exitCode)
 }
 
 func fail(_ message: String) -> Never {
@@ -38,6 +42,8 @@ guard let command = args.first else { usage() }
 let rest = Array(args.dropFirst())
 
 switch command {
+case "-h", "--help":
+    usage(exitCode: 0)
 case "list":
     await runList(rest)
 case "copy":
@@ -48,6 +54,14 @@ case "size":
     await runSize(rest)
 case "thumb":
     await runThumb(rest)
+case "sync-compare":
+    await runSyncCompare(rest)
+case "colors":
+    await runColorRules(rest)
+case "cloud-list":
+    await runCloudList(rest)
+case "archive-list":
+    await runArchiveList(rest)
 case "compress":
     await runCompress(rest)
 case "extract":

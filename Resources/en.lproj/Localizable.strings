@@ -106,6 +106,7 @@
 "newItem.file" = "untitled";
 "undo.trash" = "Move to Trash";
 "rename.failed" = "Rename failed";
+"rename.sourceChanged" = "The item changed or is unavailable. Refresh the folder and check the item’s name.";
 "info.title" = "%@ Info";
 "info.kind" = "Kind:";
 "info.size" = "Size:";
@@ -441,6 +442,7 @@
 "batchRename.case.upper" = "UPPERCASE (ABC)";
 "batchRename.case.title" = "Title Case (Abc)";
 "batchRename.issues" = "%d conflict(s) or invalid name(s)";
+"batchRename.sourceChanged" = "An item changed or is unavailable. Select the items again.";
 "batchRename.noChanges" = "No name changes";
 "batchRename.willRename" = "Will rename %d item(s)";
 "info.titleMulti" = "%d Items Info";
@@ -455,3 +457,144 @@
 "info.computeChecksum" = "Compute Checksum (MD5 / SHA-256)";
 "info.computing" = "Computing…";
 "info.checksumReady" = "Checksum Computed";
+
+/* FolderSyncEngine */
+"menu.folderSync" = "Sync Folders…";
+"folderSync.title" = "Sync Folders";
+"folderSync.left" = "Left";
+"folderSync.right" = "Right";
+"folderSync.choose" = "Choose a Folder…";
+"folderSync.compare" = "Compare";
+"folderSync.hint" = "Includes hidden items. Selecting a folder only creates it. Select its files separately. Extra items are kept.";
+"folderSync.ready" = "Compare to preview differences without changing files.";
+"folderSync.path" = "Relative Path";
+"folderSync.status" = "Comparison";
+"folderSync.direction" = "Copy Direction";
+"folderSync.leftOnly" = "Left only";
+"folderSync.rightOnly" = "Right only";
+"folderSync.different" = "Different";
+"folderSync.identical" = "Identical";
+"folderSync.typeConflict" = "Type conflict";
+"folderSync.unsupported" = "Unsupported";
+"folderSync.link" = "Symbolic link";
+"folderSync.toRight" = "Left to right";
+"folderSync.toLeft" = "Right to left";
+"folderSync.chooseDirection" = "Choose direction…";
+"folderSync.selectLeft" = "Select left-only items";
+"folderSync.selectRight" = "Select right-only items";
+"folderSync.clear" = "Clear selection";
+"folderSync.showSame" = "Show identical items";
+"folderSync.pending" = "Choose a copy direction for the remaining files (%ld).";
+"folderSync.review" = "Review Selection…";
+"folderSync.reviewHint" = "Only selected items are shown. Check the directions. Replacing a destination file cannot be undone.";
+"folderSync.summary" = "Left to right %ld · Right to left %ld · Replace %ld";
+"folderSync.allowReplace" = "Allow replacement of %ld files at their destinations";
+"folderSync.start" = "Start Sync";
+"folderSync.close" = "Close";
+"folderSync.cancelling" = "Cancelling… Completed changes will be kept.";
+"folderSync.comparing" = "Compared %ld · Read %@ · %@";
+"folderSync.executing" = "Processed %ld / %ld · %@ · %@";
+"folderSync.trash" = "Choose folders outside the Trash.";
+"folderSync.failed" = "Unable to continue. Check both paths and permissions, then compare again.";
+"folderSync.result" = "Completed %ld · Skipped %ld · Failed %ld · Copied %@";
+
+/* Archive browser */
+"menu.browseArchive" = "Browse Archive…";
+"archive.browser.extract" = "Extract Selection…";
+"archive.browser.loading" = "Reading archive…";
+"archive.browser.empty" = "This archive is empty.";
+"archive.browser.encrypted" = "Encrypted";
+"archive.browser.confirm" = "Choose a destination for the selected items (%ld). NSpace will extract them into a new folder, preserve the archive’s folder structure, and leave existing files untouched. The total extracted size cannot exceed 2 GiB.";
+"archive.browser.password" = "Archive password";
+"archive.browser.destinationError" = "Choose a local folder outside the Trash.";
+"archive.browser.extracted" = "Extracted to %@";
+"archive.browser.extracting" = "Extracting selection…";
+"archive.browser.cancelling" = "Cancelling…";
+"archive.browser.readError" = "Unable to read the archive. %@";
+"archive.browser.extractError" = "Unable to extract the selection. %@";
+
+/* Remote locations */
+"menu.remoteLocations" = "Remote Locations…";
+
+/* Quick Launch */
+"menu.quickLaunch" = "Quick Launch…";
+"quickLaunch.title" = "Quick Launch";
+"quickLaunch.filter" = "Filter by name or path";
+"quickLaunch.empty" = "Use Add to choose apps, files, folders, or workspaces.";
+"quickLaunch.hint" = "Use arrow keys to select, Return to open, Esc to close";
+"quickLaunch.add" = "Add";
+"quickLaunch.pick" = "Choose Apps, Files, or Folders…";
+"quickLaunch.workspace" = "Workspace";
+"quickLaunch.remove" = "Remove from Quick Launch and keep the original";
+"quickLaunch.up" = "Move Up";
+"quickLaunch.down" = "Move Down";
+"quickLaunch.checking" = "Checking items…";
+"quickLaunch.unsupported" = "Scripts, executables and links aren’t supported";
+"quickLaunch.workspaceUnavailable" = "No unique matching workspace in this pane";
+"quickLaunch.unavailable" = "Item changed or unavailable. Add it again.";
+"quickLaunch.openFailed" = "Can’t open item. Check the target or default app.";
+
+/* Desktop */
+"desktop.toggle" = "NSpace Desktop";
+"desktop.close" = "Turn Off NSpace Desktop";
+"desktop.arrange" = "Arrange By";
+"desktop.openWindow" = "Show in an NSpace Window";
+"desktop.loading" = "Loading folder…";
+"desktop.unavailable" = "Can’t read this folder. Check its location and permissions, then refresh.";
+"desktop.openFailed" = "Some items couldn’t be opened";
+
+/* Workspace hotkeys */
+"settings.workspaceHotkey.title" = "Global Workspace Shortcuts";
+"settings.workspaceHotkey.note" = "Switch to a workspace from any app. If its window is closed, the shortcut reopens the workspace.";
+"settings.workspaceHotkey.modifier" = "Include Command, Option, or Control in the shortcut.";
+"settings.workspaceHotkey.conflict" = "This shortcut is already in use. Try another combination.";
+"settings.workspaceHotkey.unavailable" = "This global shortcut is unavailable. Try another combination.";
+"settings.workspaceHotkey.missing" = "The workspace folder is missing or inaccessible.";
+"settings.workspaceHotkey.clear" = "Clear Shortcut for This Workspace";
+"settings.workspaceHotkey.tab" = "Window %ld · Pane %ld · Tab %ld · %@";
+"settings.workspaceHotkey.closed" = "Closed · %@";
+"settings.workspaceHotkey.empty" = "No Workspaces";
+"settings.workspaceHotkey.space" = "Space";
+
+/* Color rules */
+"settings.tab.colorRules" = "Color Rules";
+
+/* Folder sync feedback */
+"folderSync.error.folders" = "Choose two different local folders. Neither folder can be inside the other.";
+"folderSync.error.ambiguousName" = "A file name could not be identified. Check for duplicate or invalid names, then compare again.";
+"folderSync.error.changed" = "A file or path changed. Compare again and check both versions.";
+"folderSync.error.selection" = "Compare again, select items in the new preview and confirm the sync.";
+"folderSync.error.direction" = "Cannot copy in this direction. Check the item types, contents and copy direction.";
+"folderSync.error.replacement" = "Replacement was not approved. Check the copy direction and confirm whether to replace the file.";
+"folderSync.error.permissions" = "Access denied. Check read access to the source and write access to the destination.";
+"folderSync.error.space" = "Not enough free space or disk quota. Free up space and compare again.";
+"folderSync.error.readOnly" = "The destination volume is read-only. Choose a writable destination.";
+"folderSync.error.missing" = "Path unavailable. Check that the folder still exists and the drive is connected.";
+"folderSync.error.link" = "The path follows a symbolic link. Choose the actual folder directly.";
+"folderSync.error.retry" = "The file system is temporarily unavailable. Compare again in a moment.";
+"folderSync.error.system" = "File system error (%ld). Check the drive and permissions, then compare again.";
+"folderSync.error.targetChanged" = "The destination changed during replacement. The original was kept as “%@”. Check both files before continuing.";
+"folderSync.error.originalRetained" = "The file was replaced. The original is still available as “%@”. Check both files.";
+"folderSync.error.failedItem" = "Failed · %@";
+"folderSync.error.skippedItem" = "Skipped · %@";
+"folderSync.error.diagnostics" = "Show original diagnostics";
+
+/* Archive browser feedback */
+"archive.browser.error.source" = "Check that the archive is intact and readable.";
+"archive.browser.error.format" = "Check the archive format and contents. Links and unsafe paths are not supported.";
+"archive.browser.error.selection" = "Refresh the archive and select the items again.";
+"archive.browser.error.output" = "Refresh the archive and choose a writable folder with enough space.";
+"archive.browser.error.password" = "Check the archive password and read access.";
+"archive.browser.error.retry" = "Try again in a moment.";
+"archive.browser.limit.index" = "This archive exceeds the browsing limits. NSpace can list up to 100,000 items, including implicit folders. Path and index size limits also apply.";
+"archive.browser.limit.bytes" = "Size limit exceeded. NSpace can extract up to 2 GiB at a time and scan up to 8 GiB in a compressed TAR archive. Select fewer items or split the archive.";
+"archive.retryFailed" = "Retry Failed Archives";
+"archive.extractionIncomplete" = "Extraction incomplete. %ld succeeded, %ld unfinished.";
+"archive.sourceChanged" = "An item changed or is unavailable. NSpace kept the originals. Select the items again.";
+
+/* Folder sync results */
+"folderSync.error.notWritten" = "Nothing was written to this destination item.";
+"folderSync.error.rolledBack" = "The replacement was rolled back. Check the destination file.";
+"folderSync.error.swapped" = "The replacement took place. The current destination contents are unverified.";
+"folderSync.error.unverified" = "The replacement took place, but the original could not be located with certainty. Check the destination and the staging path “%@”.";
+"folderSync.error.directoryCreated" = "The folder was created. Check its location, permissions and timestamps.";

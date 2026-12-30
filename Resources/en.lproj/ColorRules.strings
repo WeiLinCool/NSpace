@@ -1,0 +1,41 @@
+/* Settings > File Colors. The tab title uses settings.tab.colorRules in the main table. */
+"master" = "Enable file colors";
+"priority" = "The first enabled match wins, from top to bottom. Names and extensions ignore case.";
+"empty" = "Add your first rule below.";
+"enabled" = "Enable this rule";
+"disabled" = "Disabled";
+"add" = "New rule";
+"remove" = "Delete selected rule";
+"up" = "Raise priority";
+"down" = "Lower priority";
+"create" = "Add Rule";
+"apply" = "Apply Changes";
+"retry" = "Retry";
+"condition" = "Match condition";
+"color" = "Marker color";
+"extensionsHint" = "e.g. pdf, jpg, tar.gz";
+"typeHint" = "e.g. public.png";
+"nameHint" = "File name or text";
+
+"match.extensions" = "Extension";
+"match.nameIs" = "Name is";
+"match.nameContains" = "Name contains";
+"match.nameBegins" = "Name starts with";
+"match.nameEnds" = "Name ends with";
+"match.typeIdentifier" = "Type identifier";
+"match.file" = "Regular files";
+"match.folder" = "Folders";
+"match.package" = "Apps and packages";
+"match.symlink" = "Symbolic links";
+"match.hidden" = "Hidden items";
+"match.image" = "Images";
+"match.video" = "Videos";
+"match.audio" = "Audio";
+"match.archive" = "Archives";
+"match.text" = "Text and code";
+
+"error.invalidRule" = "Enter a valid value. Separate extensions with commas.";
+"error.invalidChange" = "Couldn’t apply this change. Cancel the edit and try again.";
+"error.unreadable" = "Couldn’t read the rules. Check color-rules.json and retry. The file is unchanged.";
+"error.unsupportedVersion" = "A newer version saved these rules. Update the app to edit them.";
+"error.saveFailed" = "Changes are active but couldn’t be saved. Retry before quitting.";

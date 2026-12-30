@@ -29,8 +29,7 @@ final class FileOpsCoordinator {
     /// 本窗口的撤销栈（经 MainWindowController.windowWillReturnUndoManager 接入 ⌘Z）
     let undoManager = UndoManager()
 
-    /// 剪切态 URL 集：被剪切的行灰显；粘贴或复制后清空
-    private var cutURLs: Set<URL> = []
+    private let clipboard: FileClipboard
 
     /// 「放回原处」台账内存镜像（供 validateMenuItem 同步诚实校验，避免异步 actor 竞态）
     private var knownTrashedPaths: Set<String> = []
@@ -62,14 +61,16 @@ final class FileOpsCoordinator {
         Task { await store.record(url) }
     }
 
-    init(kernel: OperationKernel, grid: PaneGridController) {
+    init(kernel: OperationKernel, grid: PaneGridController, pasteboard: NSPasteboard = .general) {
         self.kernel = kernel
         self.grid = grid
+        clipboard = FileClipboard.shared(for: pasteboard)
+        clipboard.observe(grid)
     }
 
     // MARK: 剪贴板状态查询（列表按此灰显剪切项 + 菜单诚实校验）
 
-    func isCut(_ url: URL) -> Bool { cutURLs.contains(url) }
+    func isCut(_ url: URL) -> Bool { clipboard.isCut(url) }
 
     static var hasClipboardFiles: Bool {
         NSPasteboard.general.canReadObject(forClasses: [NSURL.self],
@@ -83,52 +84,35 @@ final class FileOpsCoordinator {
     // MARK: 复制 / 剪切 / 粘贴 / 拷贝路径
 
     func copy(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        writeToPasteboard(urls)
-        cutURLs = []
-        redrawLists()
-        Toast.show(String(format: L10n.t("toast.copied"), urls.count), in: grid?.view.window)
+        guard !urls.isEmpty, clipboard.write(urls) else { return }
+        Toast.show(L10n.f("toast.copied", urls.count), in: grid?.viewIfLoaded?.window)
     }
 
     func cut(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
-        writeToPasteboard(urls)
-        cutURLs = Set(urls)
-        redrawLists()
-        Toast.show(String(format: L10n.t("toast.cutN"), urls.count), in: grid?.view.window)
+        let origins = moveOrigins(for: urls.map(\.absoluteURL))
+        guard clipboard.write(urls, cutOrigins: origins) else { return }
+        Toast.show(L10n.f("toast.cutN", urls.count), in: grid?.viewIfLoaded?.window)
     }
 
     func paste(into directory: URL, revealIn list: FileRevealTarget? = nil) {
-        let urls = readPasteboardURLs()
-        guard !urls.isEmpty else { pasteContentAsNewFile(into: directory, revealIn: list); return }
-        let isMove = !cutURLs.isEmpty && urls.allSatisfy { cutURLs.contains($0) }
-        let spec = OperationSpec(kind: isMove ? .move : .copy, sources: urls, destination: directory)
-        let originalParents = urls.map { (url: $0, parent: $0.deletingLastPathComponent()) }
-        run(spec) { [weak self] receipt in
-            guard let self else { return }
-            if isMove {
-                self.cutURLs = []
-                self.redrawLists()
-                if let receipt, receipt.failures.isEmpty {
-                    let movedBack = originalParents.map { pair in
-                        (moved: directory.appendingPathComponent(pair.url.lastPathComponent),
-                         originalParent: pair.parent)
-                    }
-                    self.registerMoveUndo(movedBack, actionKey: "undo.move")
-                }
-            }
-            if let firstCreated = receipt?.createdURLs.first {
-                list?.prepareReveal(firstCreated, rename: false)
-            }
-        }
+        paste(into: directory, revealIn: list, forceMove: false)
     }
 
     /// ⌥⌘V「将项目移到这里」：不必先 ⌘X，直接把剪贴板里的文件移动到当前目录
     func movePaste(into directory: URL, revealIn list: FileRevealTarget? = nil) {
-        let urls = readPasteboardURLs()
+        paste(into: directory, revealIn: list, forceMove: true)
+    }
+
+    private func paste(into directory: URL, revealIn list: FileRevealTarget?, forceMove: Bool) {
+        guard let (urls, cutChange) = clipboard.readFiles() else { return }
         guard !urls.isEmpty else {
-            NSSound.beep()
-            Toast.show(L10n.t("toast.pasteNothing"), in: grid?.view.window)
+            if forceMove {
+                NSSound.beep()
+                Toast.show(L10n.t("toast.pasteNothing"), in: grid?.viewIfLoaded?.window)
+            } else {
+                pasteContentAsNewFile(into: directory, revealIn: list)
+            }
             return
         }
         let dest = directory.standardizedFileURL
@@ -136,22 +120,32 @@ final class FileOpsCoordinator {
             NSSound.beep()
             return
         }
-        let originalParents = urls.map { (url: $0, parent: $0.deletingLastPathComponent()) }
-        run(OperationSpec(kind: .move, sources: urls, destination: dest)) { [weak self] receipt in
-            guard let self else { return }
-            self.cutURLs = []
-            self.redrawLists()
-            if let receipt, receipt.failures.isEmpty {
-                let movedBack = originalParents.map { pair in
-                    (moved: dest.appendingPathComponent(pair.url.lastPathComponent),
-                     originalParent: pair.parent)
-                }
-                self.registerMoveUndo(movedBack, actionKey: "undo.move")
-                if let firstCreated = receipt.createdURLs.first {
-                    list?.prepareReveal(firstCreated, rename: false)
-                }
-                Toast.show(L10n.f("toast.movedN", urls.count), in: self.grid?.view.window)
+        let move = forceMove || cutChange != nil
+        // 首次粘贴和重试均由传输节点复验剪切时的原件，不能重新采信同名文件。
+        let origins = cutChange == nil ? nil : clipboard.beginMove()
+        let spec = OperationSpec(kind: move ? .move : .copy, sources: urls, destination: dest)
+        let cancellationID = cutChange.map(Toast.ID.cancelledPaste)
+        run(spec, origins: origins, cancellationID: cancellationID) { [weak self] receipt in
+            guard let self, let receipt else { return }
+            if move { self.registerMoveUndo() }
+            if let first = receipt.transferredItems.first?.destination {
+                list?.prepareReveal(first, rename: false)
             }
+            let result = TransferFeedback(receipt: receipt, requested: urls.count)
+            // 失败（含无回执失败）由进度窗统一呈现。
+            let window = self.grid?.viewIfLoaded?.window
+            if result.failed == 0 && (forceMove || !result.allSucceeded) {
+                Toast.show(result.message(move: move), in: window, id: result.wasCancelled ? cancellationID : nil)
+            } else if result.allSucceeded, let cancellationID {
+                Toast.dismiss(cancellationID, in: window)
+            }
+        } onTerminal: { [clipboard] state, receipt in
+            guard let cutChange else { return }
+            // 取消和失败都可能没有回执。已交付的空目录也算落盘。
+            let landed = receipt.map {
+                !$0.transferredItems.isEmpty || !$0.createdURLs.isEmpty || $0.filesDone > 0 || $0.bytesDone > 0
+            } ?? false
+            clipboard.finishMove(change: cutChange, retry: state == .cancelled && !landed)
         }
     }
 
@@ -159,8 +153,8 @@ final class FileOpsCoordinator {
     /// 内容不在本层落盘（BG-1）：随 `newFile` Command 交给内核，由 LocalOps 写。
     /// pasteboard 可注入（自测走私有板，不碰用户真实剪贴板）。
     func pasteContentAsNewFile(into directory: URL, revealIn list: FileRevealTarget? = nil,
-                               from pasteboard: NSPasteboard = .general) {
-        guard let payload = Self.contentPayload(from: pasteboard) else {
+                               from pasteboard: NSPasteboard? = nil) {
+        guard let payload = Self.contentPayload(from: pasteboard ?? clipboard.board) else {
             NSSound.beep()
             Toast.show(L10n.t("toast.pasteNothing"), in: grid?.view.window)
             return
@@ -195,21 +189,19 @@ final class FileOpsCoordinator {
 
     /// 拷贝路径。pasteboard 可注入：默认写系统剪贴板（产品行为），自测注入私有板——
     /// 既不污染用户真实剪贴板，也不会被机器上任何别的进程中途改写造成假失败（实测撞到过）。
-    func copyPaths(_ urls: [URL], to pasteboard: NSPasteboard = .general) {
+    func copyPaths(_ urls: [URL], to pasteboard: NSPasteboard? = nil) {
         guard !urls.isEmpty else { return }
-        let pb = pasteboard
-        pb.clearContents()
-        pb.setString(urls.map(\.path).joined(separator: "\n"), forType: .string)
+        let target = pasteboard.map { FileClipboard.shared(for: $0) } ?? clipboard
+        target.writeText(urls.map(\.path).joined(separator: "\n"))
         Toast.show(urls.count == 1 ? L10n.t("toast.copiedPath")
                    : String(format: L10n.t("toast.copiedPaths"), urls.count),
                    in: grid?.view.window)
     }
 
-    func copyNames(_ urls: [URL], to pasteboard: NSPasteboard = .general) {
+    func copyNames(_ urls: [URL], to pasteboard: NSPasteboard? = nil) {
         guard !urls.isEmpty else { return }
-        let pb = pasteboard
-        pb.clearContents()
-        pb.setString(urls.map(\.lastPathComponent).joined(separator: "\n"), forType: .string)
+        let target = pasteboard.map { FileClipboard.shared(for: $0) } ?? clipboard
+        target.writeText(urls.map(\.lastPathComponent).joined(separator: "\n"))
         Toast.show(urls.count == 1 ? L10n.t("toast.copiedName")
                    : L10n.f("toast.copiedNames", urls.count),
                    in: grid?.view.window)
@@ -336,6 +328,10 @@ final class FileOpsCoordinator {
     // MARK: 内核操作
 
     func moveToTrash(_ urls: [URL]) {
+        moveToTrash(urls, archiveOriginals: [])
+    }
+
+    private func moveToTrash(_ urls: [URL], archiveOriginals: [ArchiveSource]) {
         guard !urls.isEmpty else { return }
         // 废纸篓可浏览之后新出现的情形：对**已在 ~/.Trash 里**的项再 trash 一次。
         // 实测 `fm.trashItem` 此时是安全的空操作（返回同一路径、文件仍在、不抛错），
@@ -348,7 +344,8 @@ final class FileOpsCoordinator {
             Toast.show(L10n.t("toast.alreadyInTrash"), in: grid?.view.window)
             return
         }
-        run(OperationSpec(kind: .trash, sources: urls)) { [weak self] receipt in
+        run(OperationSpec(kind: .trash, sources: urls,
+                          validateSource: Self.archiveValidator(archiveOriginals))) { [weak self] receipt in
             guard let self, let receipt else { return }
             let items = receipt.trashedItems
             // 真落地的那部分必须能撤销，哪怕整个 run 因为别的项判了 .failed
@@ -379,36 +376,178 @@ final class FileOpsCoordinator {
 
     // MARK: 归档（压缩 / 解压；ArchiveEngine 胶囊，读 Preferences 归档默认值构造 ArchiveOptions）
 
+    private struct SourceChanged: ClassifiedError, LocalizedError {
+        let path: String?
+        let errorClass = ErrorClass.external
+        var localizedDescription: String { L10n.t("archive.sourceChanged") }
+        var errorDescription: String? { localizedDescription }
+    }
+
+    /// 随命令保留最初的快照，不能在轮到执行时把替代物当作新的基准。
+    private static func archiveValidator(_ originals: [ArchiveSource]) -> (@Sendable (URL) throws -> Void)? {
+        guard !originals.isEmpty else { return nil }
+        let expected = Dictionary(originals.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        return { url in
+            guard expected[url]?.isCurrent == true else { throw SourceChanged(path: url.path) }
+        }
+    }
+
     /// 压缩选中项为一个归档包（格式取设置；多源用本地化默认基名，单源节点从名字推导）
     func compress(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        let sources = urls.compactMap { ArchiveSource($0, allowDirectory: true) }
+        guard sources.count == urls.count else { archiveChanged(); return }
         let keepOriginal = Preferences.archiveKeepOriginal
         let options = ArchiveOptions(format: Preferences.archiveFormat, password: nil,
                                      keepOriginal: keepOriginal)
         // 多源归档基名用本地化"归档"（节点在共同父目录下打包）；单源交由节点省扩展名命名
         let baseName = urls.count > 1 ? L10n.t("archive.defaultName") : nil
-        run(OperationSpec(kind: .compress, sources: urls, newName: baseName, archiveOptions: options)) { [weak self] receipt in
-            guard let self, let receipt else { return }
+        run(OperationSpec(kind: .compress, sources: urls, newName: baseName, archiveOptions: options,
+                          validateSource: Self.archiveValidator(sources))) { [weak self] receipt in
+            guard let self, let receipt, receipt.failures.isEmpty, receipt.filesDone == 1,
+                  receipt.createdURLs.count == 1, ArchiveSource(receipt.createdURLs[0]) != nil else { return }
             let name = receipt.createdURLs.first?.lastPathComponent ?? ""
             Toast.show(L10n.f("toast.compressed", name), in: self.grid?.view.window)
             // 保留原文件=false → 打包成功后把原文件移到废纸篓（复用 trash + 撤销路径）
-            if !keepOriginal { self.moveToTrash(urls) }
+            if !keepOriginal { self.moveToTrash(urls, archiveOriginals: sources) }
         }
     }
 
     /// 解压选中的归档（into=nil 表示解到压缩包同目录；含"解压到…"时传目标目录）
     func extract(_ urls: [URL], into directory: URL?) {
-        let archives = urls.filter { ArchiveEngineNode.isSupportedArchive($0) }
-        guard !archives.isEmpty else { NSSound.beep(); return }
-        let keepArchive = Preferences.extractKeepArchive
+        let archives = urls.compactMap { ArchiveSource($0) }
+        guard !archives.isEmpty, archives.count == urls.count, archives.allSatisfy(\.canExtract) else {
+            archiveChanged()
+            return
+        }
+        extract(archives: archives, into: directory)
+    }
+
+    func extract(archives: [ArchiveSource], into directory: URL?) {
+        guard !archives.isEmpty else { return }
+        if let directory, !directory.isFileURL || directory.host?.isEmpty == false || TrashLocation.isInsideTrash(directory) {
+            Toast.show(L10n.t("archive.browser.destinationError"), in: grid?.viewIfLoaded?.window)
+            return
+        }
         let options = ArchiveOptions(password: nil, keepOriginal: true, extractInto: directory,
                                      createWrapper: Preferences.extractCreateWrapper)
-        run(OperationSpec(kind: .extract, sources: archives, archiveOptions: options)) { [weak self] receipt in
-            guard let self, let receipt else { return }
-            Toast.show(L10n.f("toast.extracted", receipt.createdURLs.count), in: self.grid?.view.window)
-            // 保留压缩包=false → 解压成功后把压缩包移到废纸篓
-            if !keepArchive { self.moveToTrash(archives) }
+        startExtraction(archives, options: options, keepArchive: Preferences.extractKeepArchive)
+    }
+
+    /// 每包独立提交。失败和取消也保留已发布的回执，不把整批重放给内核。
+    struct ExtractionReport {
+        struct Entry {
+            let source: ArchiveSource
+            let state: RunState
+            let receipt: OperationReceipt?
         }
+        var entries: [Entry] = []
+        var failed: [Entry] { entries.filter { $0.state != .completed } }
+        var retry: [ArchiveSource] {
+            failed.compactMap { entry in
+                guard case .failed = entry.state, entry.receipt?.createdURLs.isEmpty != false,
+                      entry.source.canExtract else { return nil }
+                return entry.source
+            }
+        }
+        var outputCount: Int { entries.reduce(0) { $0 + ($1.receipt?.createdURLs.count ?? 0) } }
+        var canRemoveOriginals: Bool {
+            !entries.isEmpty && entries.allSatisfy { entry in
+                guard entry.state == .completed, let receipt = entry.receipt,
+                      receipt.failures.isEmpty, receipt.filesDone == 1, !receipt.createdURLs.isEmpty,
+                      entry.source.canExtract else { return false }
+                return receipt.createdURLs.allSatisfy {
+                    $0.standardizedFileURL.path != entry.source.url.standardizedFileURL.path
+                        && ArchiveSource($0, allowDirectory: true) != nil
+                }
+            }
+        }
+    }
+
+    private func extractIndividually(_ archives: [ArchiveSource], options: ArchiveOptions) async -> ExtractionReport {
+        var report = ExtractionReport()
+        for source in archives {
+            guard !Task.isCancelled else { break }
+            guard source.canExtract else {
+                report.entries.append(.init(source: source, state: .failed(
+                    message: L10n.t("archive.browser.error.source"), errorClass: .external), receipt: nil))
+                continue
+            }
+            let kernel = self.kernel
+            let id = await kernel.submit(.init(kind: .extract, sources: [source.url], archiveOptions: options,
+                                               validateSource: Self.archiveValidator([source])))
+            await withTaskCancellationHandler {
+                for await projection in await kernel.projections() where projection.id == id && projection.state.isTerminal {
+                    let receipt = await kernel.receipt(id)
+                    report.entries.append(.init(source: source, state: projection.state, receipt: receipt))
+                    break
+                }
+            } onCancel: {
+                Task { await kernel.cancel(id) }
+            }
+            if report.entries.last?.state == .cancelled || Task.isCancelled { break }
+        }
+        return report
+    }
+
+    @discardableResult
+    func startExtraction(_ archives: [ArchiveSource], options: ArchiveOptions, keepArchive: Bool)
+        -> Task<ExtractionReport, Never> {
+        Task {
+            let result = await extractIndividually(archives, options: options)
+            reloadLists()
+            guard !Task.isCancelled else { return result }
+            let window = grid?.viewIfLoaded?.window
+            if result.failed.isEmpty, result.entries.count == archives.count {
+                Toast.show(L10n.f("toast.extracted", result.outputCount), in: window)
+                if !keepArchive {
+                    guard result.canRemoveOriginals else { archiveChanged(); return result }
+                    moveToTrash(archives.map(\.url), archiveOriginals: archives)
+                }
+                return result
+            }
+            guard let window else { return result }
+            let retry = result.retry
+            presentExtractionFailure(result, total: archives.count, retry: retry, options: options, in: window)
+            return result
+        }
+    }
+
+    static func extractionAlert(_ result: ExtractionReport, total: Int, retry: [ArchiveSource]) -> NSAlert {
+        let alert = NSAlert()
+        let failed = result.failed
+        let completed = result.entries.count - failed.count
+        alert.messageText = L10n.f("archive.extractionIncomplete", completed, total - completed)
+        alert.informativeText = failed.prefix(5).map { entry in
+            let message: String
+            if case let .failed(reason, _) = entry.state { message = reason }
+            else { message = L10n.t("progress.cancelled") }
+            return entry.source.url.lastPathComponent + " — " + message
+        }.joined(separator: "\n")
+        alert.addButton(withTitle: L10n.t("menu.closeWindow"))
+        if !retry.isEmpty { alert.addButton(withTitle: L10n.t("archive.retryFailed")) }
+        // 加密包可直接转入有安全输入框的所选项解压流程。
+        if retry.count == 1, ArchiveEngineNode.canBrowse(retry[0].url) {
+            alert.addButton(withTitle: L10n.t("menu.browseArchive"))
+        }
+        return alert
+    }
+
+    private func presentExtractionFailure(_ result: ExtractionReport, total: Int, retry: [ArchiveSource],
+                                          options: ArchiveOptions, in window: NSWindow) {
+        let alert = Self.extractionAlert(result, total: total, retry: retry)
+        alert.beginSheetModal(for: window) { [weak self, weak window] response in
+            if response == .alertThirdButtonReturn, let source = retry.first {
+                ArchiveBrowserController.present(source: source, in: window)
+            } else if response == .alertSecondButtonReturn, !retry.isEmpty {
+                // 部分失败后不再自动清理任何原件，包括重试成功的那一份。
+                self?.startExtraction(retry, options: options, keepArchive: true)
+            }
+        }
+    }
+
+    private func archiveChanged() {
+        Toast.show(L10n.t("archive.sourceChanged"), in: grid?.viewIfLoaded?.window)
     }
 
     func newFolder(in directory: URL, revealIn list: FileRevealTarget?) {
@@ -428,19 +567,13 @@ final class FileOpsCoordinator {
     /// ⌃⌘N 用所选项目新建文件夹（Finder 经典效率流）：建目录 → 移入所选 → 选中文件夹并进入重命名
     func newFolderWithSelection(_ urls: [URL], in directory: URL, revealIn list: FileRevealTarget?) {
         guard !urls.isEmpty else { return }
+        // 建目录也要排队，不能等建完时才把同名替代物当成原始选区。
+        let origins = moveOrigins(for: urls)
         run(OperationSpec(kind: .newFolder, sources: [], destination: directory,
                           newName: L10n.t("newItem.folder"))) { [weak self] receipt in
             guard let self, let folderURL = receipt?.createdURLs.first else { return }
-            let originalParents = urls.map { (url: $0, parent: $0.deletingLastPathComponent()) }
-            self.run(OperationSpec(kind: .move, sources: urls, destination: folderURL)) { [weak self] moveReceipt in
-                guard let self else { return }
-                if let moveReceipt, moveReceipt.failures.isEmpty {
-                    let movedBack = originalParents.map { pair in
-                        (moved: folderURL.appendingPathComponent(pair.url.lastPathComponent),
-                         originalParent: pair.parent)
-                    }
-                    self.registerMoveUndo(movedBack, actionKey: "undo.move")
-                }
+            // 文件夹已创建，即便后续移动没有全部成功，仍定位这个文件夹。
+            self.transfer(urls: urls, into: folderURL, move: true, origins: origins) { _ in
                 list?.prepareReveal(folderURL, rename: true)
             }
         }
@@ -455,49 +588,77 @@ final class FileOpsCoordinator {
     }
 
     func executeBatchRename(pairs: [RenamePair], revealIn list: FileRevealTarget? = nil) {
-        guard !pairs.isEmpty else { return }
-        run(OperationSpec(kind: .batchRename, sources: pairs.map(\.source), renamePairs: pairs)) { [weak self] receipt in
-            guard let self, let receipt else { return }
-            if !receipt.renamedItems.isEmpty {
-                let reversePairs = receipt.renamedItems.map {
-                    RenamePair(source: $0.renamed, newName: $0.original.lastPathComponent)
-                }
-                self.undoManager.registerUndo(withTarget: self) { coord in
-                    MainActor.assumeIsolated {
-                        coord.executeBatchRename(pairs: reversePairs, revealIn: list)
-                    }
-                }
-                self.undoManager.setActionName(L10n.t("undo.batchRename"))
-            }
-            if let first = receipt.createdURLs.first {
-                list?.prepareReveal(first, rename: false)
-            }
-            Toast.show(L10n.f("toast.batchRenamedN", receipt.filesDone), in: self.grid?.view.window)
-        }
+        executeBatchRename(pairs: .init(pairs: pairs), revealIn: list)
     }
 
-    /// 行内重命名提交（FG-6：失败由调用方原子回滚旧名 + 原位红字；成功入 Undo 栈支持 ⌘Z）
+    /// 非编辑器入口也要在返回事件循环前固定身份。
     func rename(_ url: URL, to newName: String, completion: @escaping @MainActor (Bool) -> Void) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != url.lastPathComponent else { completion(true); return }
-        let oldName = url.lastPathComponent
-        Task { @MainActor in
-            let id = await kernel.submit(OperationSpec(kind: .rename, sources: [url], newName: trimmed))
-            let ok = await waitTerminal(id)
-            if ok {
-                let dst = (await kernel.receipt(id))?.createdURLs.first
-                    ?? url.deletingLastPathComponent().appendingPathComponent(trimmed)
-                self.registerRenameUndo(at: dst, restoreName: oldName)
-                reloadLists()
-            }
-            completion(ok)
+        guard let expected = DirectoryEntryID(url) else {
+            Toast.show(L10n.t("rename.sourceChanged"), in: grid?.viewIfLoaded?.window)
+            completion(false)
+            return
         }
+        Task { completion(await rename(url, to: trimmed, expected: expected) != nil) }
     }
 
-    private func registerRenameUndo(at currentURL: URL, restoreName: String) {
-        undoManager.registerUndo(withTarget: self) { coord in
+    func rename(_ url: URL, to newName: String, expected: DirectoryEntryID) async -> URL? {
+        guard let dst = await performRename(url, to: newName, expected: expected) else { return nil }
+        registerRenameUndo(from: dst, to: url, expected: expected, history: RenameHistory())
+        return dst
+    }
+
+    private struct RenameSourceChanged: ClassifiedError {
+        let errorClass = ErrorClass.external
+        var localizedDescription: String { L10n.t("rename.sourceChanged") }
+    }
+
+    private func performRename(_ url: URL, to name: String, expected: DirectoryEntryID) async -> URL? {
+        let spec = OperationSpec(kind: .rename, sources: [url], newName: name, validateSource: { source in
+            guard DirectoryEntryID(source) == expected else { throw RenameSourceChanged() }
+        })
+        defer { reloadLists() }
+        do { try spec.validateSources() } catch {
+            Toast.show(L10n.t("rename.sourceChanged"), in: grid?.viewIfLoaded?.window)
+            return nil
+        }
+        let id = await kernel.submit(spec)
+        guard await waitTerminal(id), let receipt = await kernel.receipt(id),
+              receipt.filesDone == 1, receipt.createdURLs.count == 1, let dst = receipt.createdURLs.first,
+              dst.path == url.deletingLastPathComponent().appendingPathComponent(name).path else {
+            let key = DirectoryEntryID(url) == expected ? "rename.failed" : "rename.sourceChanged"
+            Toast.show(L10n.t(key), in: grid?.viewIfLoaded?.window)
+            return nil
+        }
+        // 不能把落地后、读取回执前换入的文件注册为新的撤销对象。
+        guard DirectoryEntryID(dst) == expected else {
+            Toast.show(L10n.t("rename.sourceChanged"), in: grid?.viewIfLoaded?.window)
+            return nil
+        }
+        return dst
+    }
+
+    @MainActor private final class RenameHistory {
+        var pending: Task<Bool, Never>?
+    }
+
+    private func registerRenameUndo(from src: URL, to dst: URL, expected: DirectoryEntryID, history: RenameHistory) {
+        // UndoManager 仅在同步回调内把反向操作放入正确的栈。每次改名独立持有目标，
+        // 快速连续撤销/重做按顺序执行，失败只清除这一条的反向操作。
+        undoManager.registerUndo(withTarget: history) { [weak self, history] _ in
             MainActor.assumeIsolated {
-                coord.rename(currentURL, to: restoreName) { _ in }
+                guard let self else { return }
+                self.registerRenameUndo(from: dst, to: src, expected: expected, history: history)
+                let previous = history.pending
+                history.pending = Task {
+                    guard await previous?.value != false else { return false }
+                    guard await self.performRename(src, to: dst.lastPathComponent, expected: expected) != nil else {
+                        self.undoManager.removeAllActions(withTarget: history)
+                        return false
+                    }
+                    return true
+                }
             }
         }
         undoManager.setActionName(L10n.t("undo.rename"))
@@ -548,6 +709,7 @@ final class FileOpsCoordinator {
 
     /// 显式复制/移动到目录（暂存架批量操作用；onComplete(true) 表示操作完成）
     func transfer(urls: [URL], into destination: URL, move: Bool,
+                  origins: [URL: MoveOrigin]? = nil,
                   onComplete: (@MainActor (Bool) -> Void)? = nil) {
         guard !urls.isEmpty else { onComplete?(false); return }
         let dest = destination.standardizedFileURL
@@ -560,21 +722,17 @@ final class FileOpsCoordinator {
             onComplete?(false)
             return
         }
-        let originalParents = urls.map { (url: $0, parent: $0.deletingLastPathComponent()) }
-        run(OperationSpec(kind: move ? .move : .copy, sources: urls, destination: dest)) { [weak self] receipt in
-            // 成功落地才吐司（取消/失败 receipt==nil，失败另有自己的呈现）
-            if let receipt {
-                if move, receipt.failures.isEmpty {
-                    let movedBack = originalParents.map { pair in
-                        (moved: dest.appendingPathComponent(pair.url.lastPathComponent),
-                         originalParent: pair.parent)
-                    }
-                    self?.registerMoveUndo(movedBack, actionKey: "undo.move")
-                }
-                Toast.show(L10n.f(move ? "toast.movedN" : "toast.copiedN", urls.count),
-                           in: self?.grid?.view.window)
+        let spec = OperationSpec(kind: move ? .move : .copy, sources: urls, destination: dest)
+        run(spec, origins: origins) { [weak self] receipt in
+            guard let self, let receipt else { onComplete?(false); return }
+            let result = TransferFeedback(receipt: receipt, requested: urls.count)
+            if move { self.registerMoveUndo() }
+            // 进度窗会立即展示失败项、计数和恢复建议，包括有真实失败的中途取消。
+            if result.failed == 0 {
+                Toast.show(result.message(move: move), in: self.grid?.viewIfLoaded?.window)
             }
-            onComplete?(receipt != nil)
+            // 暂存架的 true 会清空整批；不能把部分成功或全部跳过报成全部完成。
+            onComplete?(result.allSucceeded)
         }
     }
 
@@ -625,9 +783,28 @@ final class FileOpsCoordinator {
 
     // MARK: 内部：提交 + 等待终态 + 刷新
 
-    private func run(_ spec: OperationSpec, onComplete: (@MainActor (OperationReceipt?) -> Void)? = nil) {
+    private func moveOrigins(for urls: [URL]) -> [URL: MoveOrigin] {
+        urls.reduce(into: [:]) { $0[$1] = MoveOrigin($1) }
+    }
+
+    private func run(_ spec: OperationSpec, origins: [URL: MoveOrigin]? = nil,
+                     cancellationID: Toast.ID? = nil,
+                     onComplete: (@MainActor (OperationReceipt?) -> Void)? = nil,
+                     onTerminal: (@MainActor (RunState, OperationReceipt?) -> Void)? = nil) {
+        let originals = origins ?? (spec.kind == .move ? moveOrigins(for: spec.sources) : [:])
         Task { @MainActor in
-            let id = await kernel.submit(spec)
+            let id: UUID
+            if spec.kind == .move {
+                // 交给节点逐项复验，某个源在队列中被替换时不影响其余项的回执。
+                id = await kernel.submit(OperationSpec(kind: .move, sources: spec.sources,
+                                                        destination: spec.destination, newName: spec.newName) { url in
+                    try spec.validateSource?(url)
+                    guard let expected = originals[url], MoveOrigin(url) == expected else { throw MoveStep.Changed() }
+                })
+            } else {
+                do { try spec.validateSources() } catch { archiveChanged(); return }
+                id = await kernel.submit(spec)
+            }
             var receipt: OperationReceipt?
             for await p in await kernel.projections() where p.id == id {
                 guard p.state.isTerminal else { continue }
@@ -635,9 +812,24 @@ final class FileOpsCoordinator {
                 // 但内核已把回执存下（里面有真落地的那部分）。只在 .completed 取回执
                 // 等于把"已经做成的事"连同状态一起丢掉——撤销与汇报全没了。
                 receipt = await kernel.receipt(id)
+                if spec.kind == .trash, spec.validateSource != nil, receipt == nil,
+                   case let .failed(message, _) = p.state {
+                    Toast.show(message, in: grid?.viewIfLoaded?.window)
+                }
+                // 无回执的传输失败也由进度窗呈现。快速取消不会自动弹窗。
+                if receipt == nil, p.state == .cancelled, spec.kind == .move || spec.kind == .copy {
+                    Toast.show(L10n.t("progress.cancelled"), in: grid?.viewIfLoaded?.window, id: cancellationID)
+                }
+                onTerminal?(p.state, receipt)
                 break
             }
+            if spec.kind == .move, let receipt {
+                pendingMove = receipt.transferredItems.compactMap { item in
+                    originals[item.source].flatMap { MoveStep(reversing: item, original: $0) }
+                }
+            }
             onComplete?(receipt)
+            pendingMove = []
             reloadLists()
         }
     }
@@ -653,29 +845,86 @@ final class FileOpsCoordinator {
         return false
     }
 
-    private func registerMoveUndo(_ items: [(moved: URL, originalParent: URL)], actionKey: String) {
-        let valid = items.filter { $0.moved.deletingLastPathComponent().standardizedFileURL.path != $0.originalParent.standardizedFileURL.path }
-        guard !valid.isEmpty else { return }
-        undoManager.registerUndo(withTarget: self) { coord in
-            MainActor.assumeIsolated {
-                coord.undoMovedItems(valid)
-            }
-        }
-        undoManager.setActionName(L10n.t(actionKey))
+    // 仅在 run 的同步完成回调内有效，来自本次回执中可安全还原的实际落点。
+    private var pendingMove: [MoveStep] = []
+    private(set) var moveReplay: Task<Void, Never>?
+
+    private final class MoveAction {
+        var steps: [MoveStep] = []
     }
 
-    private func undoMovedItems(_ items: [(moved: URL, originalParent: URL)]) {
-        // 按目标父目录分组还原并注册重做
-        let grouped = Dictionary(grouping: items) { $0.originalParent.standardizedFileURL }
-        for (parent, group) in grouped {
-            let sources = group.map(\.moved)
-            let reverse = group.map { (moved: parent.appendingPathComponent($0.moved.lastPathComponent),
-                                     originalParent: $0.moved.deletingLastPathComponent()) }
-            run(OperationSpec(kind: .move, sources: sources, destination: parent)) { [weak self] receipt in
-                if let receipt, receipt.failures.isEmpty {
-                    self?.registerMoveUndo(reverse, actionKey: "undo.move")
+    private func registerMoveUndo() {
+        guard !pendingMove.isEmpty else { return }
+        let action = MoveAction()
+        action.steps = pendingMove
+        pendingMove = []
+        // 异步完成的两个独立命令即使落在同一轮事件循环，也应各占一步。
+        let automatic = undoManager.groupsByEvent
+        if automatic, undoManager.groupingLevel == 1 {
+            // 先前命令的自动分组仍打开。保持事件结束时由系统关闭分组的约定。
+            undoManager.endUndoGrouping()
+            undoManager.beginUndoGrouping()
+            registerMoveAction(action)
+            return
+        }
+        undoManager.groupsByEvent = false
+        undoManager.beginUndoGrouping()
+        registerMoveAction(action)
+        undoManager.endUndoGrouping()
+        undoManager.groupsByEvent = automatic
+    }
+
+    private func registerMoveAction(_ action: MoveAction) {
+        // UndoManager 弱持有 target。每次独立持有本次动作，失败时只移除它，不伤其他命令。
+        undoManager.registerUndo(withTarget: action) { [weak self, action] _ in
+            self?.replayMove(action)
+        }
+        undoManager.setActionName(L10n.t("undo.move"))
+    }
+
+    private func replayMove(_ action: MoveAction) {
+        // 必须在 isUndoing/isRedoing 仍为 true 时注册反向动作。快速连续按键依次等待
+        // 上一批的回执，只反转真落地的步骤，绝不在异步完成后重新压入普通撤销栈。
+        let inverse = MoveAction()
+        registerMoveAction(inverse)
+        let previous = moveReplay
+        moveReplay = Task {
+            await previous?.value
+            var cancelled = false
+            var completed = 0
+            var needsSummary = false
+            for step in action.steps.reversed() {
+                // 未提交内核的身份变化、占名冲突没有进度行，必须保留唯一的可见提示。
+                do { try step.validate(step.from) } catch { needsSummary = true; continue }
+                let spec = OperationSpec(kind: .move, sources: [step.from],
+                                         destination: step.to.deletingLastPathComponent(),
+                                         newName: step.to.lastPathComponent, validateSource: step.validate)
+                let id = await kernel.submit(spec)
+                var reportedFailure = false
+                for await p in await kernel.projections() where p.id == id && p.state.isTerminal {
+                    if case .failed = p.state { reportedFailure = true }
+                    cancelled = p.state == .cancelled
+                    break
                 }
+                let receipt = await kernel.receipt(id)
+                if let item = receipt?.transferredItems.first, item.source == step.from {
+                    completed += 1
+                    if let reverse = MoveStep(reversing: item, original: step.identity) {
+                        inverse.steps.append(reverse)
+                    }
+                } else if !reportedFailure {
+                    needsSummary = true
+                }
+                cancelled = cancelled || receipt?.wasCancelled == true
+                if cancelled { break }
             }
+            if inverse.steps.isEmpty { undoManager.removeAllActions(withTarget: inverse) }
+            if needsSummary {
+                let prefix = cancelled ? L10n.t("progress.cancelled") + " · " : ""
+                let text = TransferFeedback.text("transfer.moveIncomplete", completed, action.steps.count)
+                Toast.show(prefix + text, in: grid?.viewIfLoaded?.window)
+            }
+            reloadLists()
         }
     }
 
@@ -687,22 +936,4 @@ final class FileOpsCoordinator {
         }
     }
 
-    /// 仅重绘（剪切灰显变化，无需重新读盘）
-    private func redrawLists() {
-        grid?.visiblePanes.forEach { $0.redrawActiveList() }
-    }
-
-    // MARK: 剪贴板读写
-
-    private func writeToPasteboard(_ urls: [URL]) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects(urls as [NSURL])
-    }
-
-    private func readPasteboardURLs() -> [URL] {
-        let pb = NSPasteboard.general
-        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        return (pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL]) ?? []
-    }
 }

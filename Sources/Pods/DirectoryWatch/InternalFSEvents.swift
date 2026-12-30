@@ -33,11 +33,11 @@ final class WatchPump: @unchecked Sendable {
     /// 回调线程调用：仅当事件命中"目录自身或直接子项"时投递信号。
     /// FSEvents(FileEvents) 对 watch 路径是递归上报——深层子树的变化与"该目录列表"无关，
     /// 不过滤会把后台构建等子树噪声放大成 0.3s 一次的整目录重载（空闲 CPU 25%+ 的元凶）。
-    func emit(paths: [String]) {
-        lock.lock(); let dead = stopped; let root = path; lock.unlock()
-        guard !dead else { return }
-        let normalizedRoot = root.hasSuffix("/") ? String(root.dropLast()) : root
-        let relevant = paths.contains { p in
+    func emit(paths: [String], rescan: Bool) {
+        lock.lock(); let active = running && !stopped; lock.unlock()
+        guard active else { return }
+        let normalizedRoot = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        let relevant = rescan || paths.contains { p in
             let np = p.hasSuffix("/") ? String(p.dropLast()) : p
             return np == normalizedRoot
                 || (np as NSString).deletingLastPathComponent == normalizedRoot
@@ -50,13 +50,20 @@ final class WatchPump: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard stream == nil, !stopped else { return }
 
-        // info 传 unretained self：WatchPump 生命周期覆盖 stream（stop/deinit 必先拆流），无悬垂。
+        // 已入队的回调可能迟于 stop 到达。流持有回调上下文，DirectoryWatcher.stop/deinit 拆流。
         var context = FSEventStreamContext(
             version: 0,
             info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil, release: nil, copyDescription: nil)
+            retain: { info in
+                guard let info else { return nil }
+                _ = Unmanaged<WatchPump>.fromOpaque(info).retain()
+                return info
+            }, release: { info in
+                if let info { Unmanaged<WatchPump>.fromOpaque(info).release() }
+            }, copyDescription: nil)
 
         let flags = UInt32(kFSEventStreamCreateFlagFileEvents
+            | kFSEventStreamCreateFlagWatchRoot   // 当前目录或任一祖先被移走
             | kFSEventStreamCreateFlagNoDefer)   // NoDefer: 首个变化即刻上报，其后才按 latency 合并
 
         guard let s = FSEventStreamCreate(
@@ -109,7 +116,7 @@ final class WatchPump: @unchecked Sendable {
     }
 }
 
-// C 回调 trampoline：经 info 指针取回 WatchPump（unretained），解析事件路径后过滤投递。
+// 根路径变化、丢事件要求整目录重读，不受普通子项的路径过滤限制。
 private func watchCallback(
     _ streamRef: ConstFSEventStreamRef,
     _ info: UnsafeMutableRawPointer?,
@@ -122,9 +129,12 @@ private func watchCallback(
     // 未用 UseCFTypes：eventPaths 是 char** 数组
     let raw = eventPaths.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
     var paths: [String] = []
+    var rescan = false
+    let mask = UInt32(kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMustScanSubDirs)
     paths.reserveCapacity(numEvents)
     for i in 0..<numEvents {
+        if eventFlags[i] & mask != 0 { rescan = true; break }
         if let cstr = raw[i] { paths.append(String(cString: cstr)) }
     }
-    Unmanaged<WatchPump>.fromOpaque(info).takeUnretainedValue().emit(paths: paths)
+    Unmanaged<WatchPump>.fromOpaque(info).takeUnretainedValue().emit(paths: paths, rescan: rescan)
 }

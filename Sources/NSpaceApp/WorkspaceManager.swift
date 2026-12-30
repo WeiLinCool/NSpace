@@ -6,8 +6,23 @@ import SessionStore
 final class WorkspaceManager {
     typealias History = (back: [URL], forward: [URL])
     private struct Entry {
+        let id: UUID
         var pane: SessionPane
-        var history: History = ([], [])
+        var history: History
+
+        init(pane: SessionPane, history: History = ([], []), id: UUID = UUID()) {
+            self.id = id
+            self.pane = pane
+            // 标识只随快照持久化，不能影响窗格判断是否需要重新加载内容。
+            self.pane.tab.workspaceID = nil
+            self.history = history
+        }
+
+        var snapshot: SessionPane {
+            var saved = pane
+            saved.tab.workspaceID = id
+            return saved
+        }
     }
 
     private var entries: [Entry]
@@ -24,17 +39,23 @@ final class WorkspaceManager {
 
     init?(restoring tabs: SessionPaneTabs) {
         guard !tabs.tabs.isEmpty else { return nil }
-        entries = tabs.tabs.map { Entry(pane: $0) }
+        let counts = Dictionary(grouping: tabs.tabs.compactMap(\.tab.workspaceID), by: { $0 })
+        entries = tabs.tabs.map { pane in
+            // 重号时没有任何一项能证明自己就是原标签，第一项也不能沿用旧 ID。
+            let unique = pane.tab.workspaceID.flatMap { counts[$0]?.count == 1 ? $0 : nil }
+            return Entry(pane: pane, id: unique ?? UUID())
+        }
         activeIndex = min(max(0, tabs.activeIndex), entries.count - 1)
         mru = [activeIndex]
     }
 
     var count: Int { entries.count }
     var activeState: SessionPane { entries[activeIndex].pane }
+    var activeID: UUID { entries[activeIndex].id }
     var activeHistory: History { entries[activeIndex].history }
     var canReopenClosed: Bool { !closedStack.isEmpty }
     var snapshot: SessionPaneTabs {
-        SessionPaneTabs(tabs: entries.map { $0.pane }, activeIndex: activeIndex)
+        SessionPaneTabs(tabs: entries.map(\.snapshot), activeIndex: activeIndex)
     }
 
     /// 工作区标签标题 = 目录名；仅当存在不同路径共享同一末尾目录名时才带父目录区分（避免"documents | documents"歧义）
@@ -63,7 +84,7 @@ final class WorkspaceManager {
     }
 
     func syncActive(_ pane: SessionPane, history: History) {
-        entries[activeIndex] = Entry(pane: pane, history: history)
+        entries[activeIndex] = Entry(pane: pane, history: history, id: entries[activeIndex].id)
     }
 
     /// 记录活跃（去重前插；所有 activeIndex 变更处都要过这里）
@@ -125,7 +146,8 @@ final class WorkspaceManager {
 
     func duplicate(at index: Int, limit: Int) {
         guard entries.indices.contains(index) else { return }
-        append(entries[index], limit: limit)
+        let source = entries[index]
+        append(source.pane, limit: limit, history: source.history)
     }
 
     func closeOthers(keeping index: Int) {
@@ -165,5 +187,44 @@ extension SessionWorkspaces {
             tabs.append(workspace.panes[index])
         }
         return SessionPaneTabs(tabs: tabs, activeIndex: selected)
+    }
+}
+
+extension SessionSnapshot {
+    /// 现代会话的 SessionWindow 还携带其他窗格的内容副本；只按恢复实际使用的
+    /// 标签组计数。旧版没有 secondaryPaneTabs 时沿用按列拆分的语义。
+    var workspaceIDCounts: [UUID: Int] {
+        var counts: [UUID: Int] = [:]
+        for window in windows {
+            for index in 0..<PaneLayout.quad.paneCount {
+                for pane in window.tabs(forPane: index).tabs {
+                    if let id = pane.tab.workspaceID { counts[id, default: 0] += 1 }
+                }
+            }
+        }
+        return counts
+    }
+
+    /// 建窗前一次性检查整个会话。全部重号实例都取新 ID，旧引用不按路径或顺序猜测归属。
+    mutating func repairWorkspaceIDs() -> Set<UUID> {
+        let duplicates = Set(workspaceIDCounts.compactMap { $0.value > 1 ? $0.key : nil })
+        guard !duplicates.isEmpty else { return [] }
+        func repair(_ pane: inout SessionPane) {
+            if let id = pane.tab.workspaceID, duplicates.contains(id) { pane.tab.workspaceID = UUID() }
+        }
+        for w in windows.indices {
+            for slot in windows[w].workspaces.indices {
+                for pane in windows[w].workspaces[slot].panes.indices {
+                    repair(&windows[w].workspaces[slot].panes[pane])
+                }
+            }
+            if var secondary = windows[w].secondaryPaneTabs {
+                for group in secondary.indices {
+                    for tab in secondary[group].tabs.indices { repair(&secondary[group].tabs[tab]) }
+                }
+                windows[w].secondaryPaneTabs = secondary
+            }
+        }
+        return duplicates
     }
 }

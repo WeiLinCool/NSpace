@@ -1,17 +1,49 @@
 import AppKit
 import StashStore
 
+/// 无边框按钮用整个 frame 做布局。原生 bezel 的对齐内边距会让实际命中框大于约束尺寸。
+private final class StashShelfButton: NSButton {
+    override var alignmentRectInsets: NSEdgeInsets { .init() }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+
+    func setActionName(_ name: String) {
+        toolTip = name
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(name)
+    }
+
+    // 仅处理自身获焦时的无修饰空格，避免注册窗口级快捷键或长按重复提交命令。
+    override func keyDown(with event: NSEvent) {
+        guard window?.firstResponder === self, event.keyCode == 49,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        if acceptsFirstResponder && !event.isARepeat { performClick(nil) }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard acceptsFirstResponder else { return false }
+        performClick(nil)
+        return true
+    }
+}
+
 /// 暂存架专区（QSpace 式堆叠牌堆，M14/M16/M17）：B2 hover-reveal——
-/// 常态只见牌堆 + 计数药丸（居中）；悬停 150ms 底部浮出动作条（overlay 浮层，不改布局）；
+/// 常态只见牌堆 + 计数药丸（居中）；悬停 150ms 在药丸上方浮出动作条（overlay 浮层，不改布局）；
 /// 拖拽悬停显示 accent 发丝内圈投放高亮。隐性语义：操作零文字，官方 SF Symbol + tooltip。
 @MainActor
 final class StashShelfView: NSView {
     private(set) weak var controller: StashShelfController?
 
+    private let localize: (String) -> String
+    private let accentColor: () -> NSColor
+    private let presentMenu: (NSMenu, NSButton) -> Void
     private let emptyIcon = NSImageView()
-    private let emptyLabel = NSTextField(labelWithString: L10n.t("stash.empty"))
+    private let emptyLabel: NSTextField
     private let stackPile = StashPileView()
-    private let countButton = NSButton()
+    private let countButton = StashShelfButton()
     private let contentGroup = NSStackView()
     private let dropCatcher = StashDropCatcher()
     /// hover 浮出的动作条（overlay：frame 定位，不入 Auto Layout 主链，不改布局——FG-4 空间防抖）
@@ -19,35 +51,47 @@ final class StashShelfView: NSView {
     private let floatButtons = NSStackView()
     /// 拖拽投放高亮：accent 发丝内圈（frame 定位的 overlay 环）
     private let ringView = NSView()
-    private var heightConstraint: NSLayoutConstraint?
-    private var hoverTimer: Timer?
+    private var hoverTask: Task<Void, Never>?
     private var tracking: NSTrackingArea?
 
-    /// 恒定高度（空/满一致不跳变）：牌堆区视觉稳定居中（QSpace 规格）
-    private static let emptyHeight: CGFloat = 148
-    private static let filledHeight: CGFloat = 148
+    override convenience init(frame frameRect: NSRect) {
+        self.init(frame: frameRect, localize: { L10n.t($0) }, accentColor: { Theme.accent }) { menu, sender in
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        }
+    }
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    init(frame: NSRect = .zero, localize: @escaping (String) -> String,
+         accentColor: @escaping () -> NSColor, presentMenu: @escaping (NSMenu, NSButton) -> Void) {
+        self.localize = localize
+        self.accentColor = accentColor
+        self.presentMenu = presentMenu
+        emptyLabel = NSTextField(labelWithString: localize("stash.empty"))
+        super.init(frame: frame)
         wantsLayer = true
         registerForDraggedTypes([.fileURL])
 
         emptyIcon.image = NSImage.officialSymbol("tray.and.arrow.down",
-                                                 accessibility: L10n.t("sidebar.stash"))
+                                                 accessibility: localize("sidebar.stash"))
         emptyIcon.symbolConfiguration = .init(pointSize: 13, weight: .regular)
         emptyIcon.contentTintColor = .tertiaryLabelColor
         emptyLabel.font = .systemFont(ofSize: 11)
         emptyLabel.textColor = .tertiaryLabelColor
+        emptyLabel.usesSingleLineMode = true
+        emptyLabel.lineBreakMode = .byTruncatingTail
 
         // 计数药丸："N ⌄" / "名称 ⌄"（10% accent 浅底、tabular-nums）；点击=逐项管理菜单
         countButton.bezelStyle = .accessoryBarAction
         countButton.isBordered = false
         countButton.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        // 长文件名只压缩水平方向，保留扩展名和完整的菜单标题。
+        countButton.cell?.usesSingleLineMode = true
+        countButton.lineBreakMode = .byTruncatingMiddle
+        countButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         countButton.imagePosition = .imageTrailing
-        countButton.image = NSImage.officialSymbol("chevron.down", accessibility: L10n.t("stash.manage"))
+        countButton.image = NSImage.officialSymbol("chevron.down", accessibility: localize("stash.manage"))
         countButton.symbolConfiguration = .init(pointSize: 8, weight: .semibold)
         countButton.contentTintColor = .labelColor
-        countButton.toolTip = L10n.t("stash.manage")
+        countButton.setActionName(localize("stash.manage"))
         countButton.target = self
         countButton.action = #selector(showManageMenu(_:))
         countButton.wantsLayer = true
@@ -55,7 +99,7 @@ final class StashShelfView: NSView {
 
         // 牌堆列（堆 + 计数药丸）——常态唯一可见组，148pt 区内居中
         contentGroup.orientation = .vertical
-        contentGroup.spacing = 2
+        contentGroup.spacing = 4
         contentGroup.alignment = .centerX
         contentGroup.addArrangedSubview(stackPile)
         contentGroup.addArrangedSubview(countButton)
@@ -91,21 +135,23 @@ final class StashShelfView: NSView {
             dropCatcher.leadingAnchor.constraint(equalTo: leadingAnchor),
             dropCatcher.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
-        let height = heightAnchor.constraint(equalToConstant: Self.emptyHeight)
-        heightConstraint = height
         NSLayoutConstraint.activate([
-            height,
+            heightAnchor.constraint(equalToConstant: 148),
             // 空态：图标+文字整体居中（恒高区内视觉稳定）
             emptyLabel.centerXAnchor.constraint(equalTo: centerXAnchor, constant: 12),
             emptyLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
             emptyIcon.trailingAnchor.constraint(equalTo: emptyLabel.leadingAnchor, constant: -8),
             emptyIcon.centerYAnchor.constraint(equalTo: emptyLabel.centerYAnchor),
-            // 牌堆组整体居中（随侧栏宽度自适应，无硬编码偏移；牌堆可放大 112×100）
+            // 96 + 4 + 16，居中后上下各留 16pt。单项和多项的管理区保持同一高度。
             contentGroup.centerXAnchor.constraint(equalTo: centerXAnchor),
             contentGroup.centerYAnchor.constraint(equalTo: centerYAnchor),
             contentGroup.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
             stackPile.widthAnchor.constraint(equalToConstant: 112),
-            stackPile.heightAnchor.constraint(equalToConstant: 100),
+            stackPile.heightAnchor.constraint(equalToConstant: 96),
+            countButton.heightAnchor.constraint(equalToConstant: 16),
+            countButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 32),
+            countButton.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -16),
         ])
         refresh()
     }
@@ -118,8 +164,9 @@ final class StashShelfView: NSView {
     /// accent 三处 layer 色集中设置（外观感知：controlAccentColor 随明暗解析）
     private func applyAccentColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let accent = Theme.accent
+            let accent = accentColor()
             countButton.layer?.backgroundColor = accent.withAlphaComponent(0.10).cgColor
+            floatBar.layer?.borderColor = NSColor.separatorColor.cgColor
             ringView.layer?.borderColor = accent.cgColor
             ringView.layer?.backgroundColor = accent.withAlphaComponent(0.06).cgColor
         }
@@ -141,10 +188,9 @@ final class StashShelfView: NSView {
         floatBar.wantsLayer = true
         floatBar.layer?.cornerRadius = 8
         floatBar.layer?.borderWidth = 1
-        floatBar.layer?.borderColor = NSColor.separatorColor.cgColor
         floatBar.shadow = {
             let s = NSShadow()
-            s.shadowColor = NSColor.black.withAlphaComponent(0.28)
+            s.shadowColor = NSColor.shadowColor.withAlphaComponent(0.28)
             s.shadowBlurRadius = 8
             s.shadowOffset = NSSize(width: 0, height: -1)
             return s
@@ -158,15 +204,18 @@ final class StashShelfView: NSView {
             ("arrow.forward.square", nil, "stash.moveHere", #selector(performAction(_:)), StashAction.moveHere.tag),
             ("airdrop", "dot.radiowaves.left.and.right", "stash.airdrop", #selector(performAction(_:)), StashAction.airdrop.tag),
             ("trash", nil, "stash.clear", #selector(clearAll(_:)), 0),
-            ("ellipsis.circle", nil, "stash.manage", #selector(showManageMenuFromButton(_:)), 0),
+            ("ellipsis.circle", nil, "stash.manage", #selector(showManageMenu(_:)), 0),
         ]
         for (symbol, fallback, key, action, tag) in specs {
-            let button = NSButton()
-            button.image = NSImage.officialSymbol(symbol, fallback: fallback, accessibility: L10n.t(key))
+            let button = StashShelfButton()
+            let title = localize(key)
+            button.bezelStyle = .accessoryBarAction
+            button.image = NSImage.officialSymbol(symbol, fallback: fallback, accessibility: title)
+            button.imagePosition = .imageOnly
             button.symbolConfiguration = .init(pointSize: 12, weight: .medium)
             button.isBordered = false
             button.contentTintColor = .secondaryLabelColor
-            button.toolTip = L10n.t(key)
+            button.setActionName(title)
             button.target = self
             button.action = action
             button.tag = tag
@@ -217,19 +266,19 @@ final class StashShelfView: NSView {
         emptyIcon.isHidden = !empty
         emptyLabel.isHidden = !empty
         contentGroup.isHidden = empty
-        heightConstraint?.constant = empty ? Self.emptyHeight : Self.filledHeight
         if empty { hideFloatBar() }
 
         guard let controller, !empty else { return }
         let resolved: [(item: StashItem, url: URL?)] = items.map { ($0, controller.store.resolve($0)) }
-        stackPile.configure(urls: resolved.map(\.url))
+        stackPile.configure(urls: resolved.map(\.url), localize: localize)
         stackPile.onDragAll = { [weak self] in self?.allResolvedURLs() ?? [] }
         // 单项显示名称，多项显示数量（QSpace 惯例）
         if resolved.count == 1 {
-            countButton.title = resolved[0].url?.lastPathComponent ?? L10n.t("stash.missing")
+            countButton.title = resolved[0].url?.lastPathComponent ?? localize("stash.missing")
         } else {
             countButton.title = String(resolved.count)
         }
+        countButton.setAccessibilityValue(countButton.title)
     }
 
     private func allResolvedURLs() -> [URL] {
@@ -237,7 +286,7 @@ final class StashShelfView: NSView {
         return controller.items.compactMap { controller.store.resolve($0) }
     }
 
-    // MARK: overlay 定位（floatBar 底部居中 / ringView 内嵌）——不影响主链布局
+    // MARK: overlay 定位（浮条只覆盖牌堆下沿，管理按钮始终露出）
 
     override func layout() {
         super.layout()
@@ -245,8 +294,9 @@ final class StashShelfView: NSView {
         let barSize = floatBar.fittingSize
         let w = max(barSize.width, 132)
         let h = max(barSize.height, 28)
+        let manage = countButton.convert(countButton.bounds, to: self)
         floatBar.frame = NSRect(x: (bounds.width - w) / 2,
-                                y: 8,
+                                y: manage.maxY + 4,
                                 width: w, height: h)
     }
 
@@ -271,30 +321,29 @@ final class StashShelfView: NSView {
     }
 
     private func scheduleFloatBar() {
-        guard !(controller?.items.isEmpty ?? true) else { return }  // 空态无动作
-        hoverTimer?.invalidate()
-        hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !(self.controller?.items.isEmpty ?? true), self.ringView.isHidden else { return }
-                self.floatBar.isHidden = false
-            }
+        hoverTask?.cancel()
+        guard !contentGroup.isHidden, ringView.isHidden else { return }
+        hoverTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self, !contentGroup.isHidden, ringView.isHidden else { return }
+            floatBar.isHidden = false
         }
     }
 
     private func hideFloatBar() {
-        hoverTimer?.invalidate()
-        hoverTimer = nil
+        hoverTask?.cancel()
+        hoverTask = nil
         floatBar.isHidden = true
     }
 
     // MARK: "N ⌄" 条目管理菜单
 
     @objc private func showManageMenu(_ sender: NSButton) {
-        guard let controller else { return }
+        guard let controller, !controller.items.isEmpty else { return }
         let menu = NSMenu()
         for item in controller.items {
             let url = controller.store.resolve(item)
-            let row = NSMenuItem(title: url?.lastPathComponent ?? L10n.t("stash.missing"),
+            let row = NSMenuItem(title: url?.lastPathComponent ?? localize("stash.missing"),
                                  action: nil, keyEquivalent: "")
             if let url {
                 let icon = NSWorkspace.shared.icon(forFile: url.path)
@@ -302,7 +351,7 @@ final class StashShelfView: NSView {
                 row.image = icon
             }
             let sub = NSMenu()
-            let remove = sub.addItem(withTitle: L10n.t("stash.remove"),
+            let remove = sub.addItem(withTitle: localize("stash.remove"),
                                      action: #selector(removeOne(_:)), keyEquivalent: "")
             remove.target = self
             remove.representedObject = item.id
@@ -310,10 +359,18 @@ final class StashShelfView: NSView {
             menu.addItem(row)
         }
         menu.addItem(.separator())
-        let clear = menu.addItem(withTitle: L10n.t("stash.clear"),
+        // 从计数按钮用键盘打开时，也可执行浮条上的命令，无需先悬停。
+        for action in [StashAction.copyHere, .moveHere, .airdrop] {
+            let item = menu.addItem(withTitle: localize(action.titleKey),
+                                    action: #selector(performMenuAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = action.tag
+        }
+        menu.addItem(.separator())
+        let clear = menu.addItem(withTitle: localize("stash.clear"),
                                  action: #selector(clearAll(_:)), keyEquivalent: "")
         clear.target = self
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+        presentMenu(menu, sender)
     }
 
     @objc private func removeOne(_ sender: NSMenuItem) {
@@ -328,13 +385,13 @@ final class StashShelfView: NSView {
         controller?.perform(action)
     }
 
-    @objc private func clearAll(_ sender: Any?) {
-        controller?.clearAll()
+    @objc private func performMenuAction(_ sender: NSMenuItem) {
+        guard let action = StashAction.from(tag: sender.tag) else { return }
+        controller?.perform(action)
     }
 
-    /// "更多"钮：弹条目管理菜单（与 "N ⌄" 同源）
-    @objc private func showManageMenuFromButton(_ sender: NSButton) {
-        showManageMenu(sender)
+    @objc private func clearAll(_ sender: Any?) {
+        controller?.clearAll()
     }
 
     // MARK: 整区投放目标（文件与目录都收；子视图统一转发到这三个方法）
@@ -453,19 +510,19 @@ private final class StashPileView: NSView {
 
     override func layout() {
         super.layout()
-        // 错位堆叠：底层往左上偏 6pt/层，顶层居中（macOS 拖拽堆惯例；牌堆放大到 ~112×100）
+        // 错位堆叠：底层往左上偏 4pt/层，顶层居中。
         let size: CGFloat = 80
         let visibleLayers = layers.filter { !$0.isHidden }
         for (pos, iv) in visibleLayers.enumerated() {
             let depth = CGFloat(visibleLayers.count - 1 - pos)  // 顶层（最后）depth=0
-            iv.frame = NSRect(x: (bounds.width - size) / 2 - depth * 6,
-                              y: (bounds.height - size) / 2 + depth * 6 - 6,
+            iv.frame = NSRect(x: (bounds.width - size) / 2 - depth * 4,
+                              y: (bounds.height - size) / 2 + depth * 4 - 4,
                               width: size, height: size)
         }
     }
 
     /// urls 顺序 = 入架顺序；取最后 3 个，最新在顶层
-    func configure(urls: [URL?]) {
+    func configure(urls: [URL?], localize: (String) -> String) {
         let tail = urls.suffix(3)
         for (i, iv) in layers.enumerated() {
             let idx = tail.count - (layers.count - i)  // 对齐尾部
@@ -476,14 +533,14 @@ private final class StashPileView: NSView {
                 iv.isHidden = false
             } else if idx >= 0 {
                 iv.image = NSImage.officialSymbol("questionmark.square.dashed",
-                                                  accessibility: L10n.t("stash.missing"))
+                                                  accessibility: localize("stash.missing"))
                 iv.isHidden = false
             } else {
                 iv.isHidden = true
             }
         }
         needsLayout = true
-        toolTip = L10n.t("stash.dragHint")
+        toolTip = localize("stash.dragHint")
     }
 
     // 拖动牌堆 = 整摞拖出（每项一个 NSDraggingItem，帧错位成堆叠视觉）

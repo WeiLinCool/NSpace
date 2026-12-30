@@ -1,0 +1,9 @@
+"remote.defaultSSH" = "Use SSH Defaults";
+"remote.anonymous" = "Use Anonymous Access";
+"remote.repeatSSH" = "Provide the SSH username and any key you used before, or choose “Use SSH Defaults”.";
+"remote.repeatLogin" = "Enter your credentials again or choose “Use Anonymous Access”.";
+"remote.ftpUpload" = "Uploads require EPSV, STOU and confirmation of the file name.";
+"remote.uploadedAs" = "The server saved the upload as “%@”.";
+"remote.uploadedAsRefreshFailed" = "The list couldn’t refresh. The server saved the upload as “%@”.";
+"remote.noneDisplayable" = "This folder contains items that can’t be displayed.";
+"remote.withOmissions" = "%@  ·  %ld not shown";

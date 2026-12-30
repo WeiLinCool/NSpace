@@ -23,15 +23,15 @@ enum InfoPanel {
 }
 
 @MainActor
-private final class InfoPanelWindowController: NSWindowController, NSWindowDelegate {
+final class InfoPanelWindowController: NSWindowController, NSWindowDelegate {
     private let urls: [URL]
     private let onClose: (InfoPanelWindowController) -> Void
 
     private var sizeTask: Task<Void, Never>?
-    private var hashTask: Task<Void, Never>?
+    private(set) var hashTask: Task<Void, Never>?
 
     private let sizeValueLabel = NSTextField(labelWithString: "—")
-    private let hashButton = NSButton(title: "", target: nil, action: nil)
+    let hashButton = NSButton(title: "", target: nil, action: nil)
     private let md5ValueLabel = NSTextField(string: "")
     private let sha256ValueLabel = NSTextField(string: "")
     private let md5CopyButton = NSButton(title: "", target: nil, action: nil)
@@ -68,15 +68,18 @@ private final class InfoPanelWindowController: NSWindowController, NSWindowDeleg
 
     private func buildSingleView(for url: URL) -> NSView {
         let vals = try? url.resourceValues(forKeys: [
-            .contentTypeKey, .fileSizeKey, .creationDateKey,
+            .fileSizeKey, .creationDateKey,
             .contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey,
         ])
-        let isDir = vals?.isDirectory == true
+        // 类型描述可能因 LaunchServices 暂不可用而失败，不能改变文件夹/普通文件判断。
+        var info = stat()
+        let kind = stat(url.path, &info) == 0 ? info.st_mode & S_IFMT : 0
         let isSymlink = vals?.isSymbolicLink == true
+        let isDir = !isSymlink && (kind == S_IFDIR || vals?.isDirectory == true)
         let kindStr: String = if isSymlink {
             L10n.t("info.kind.symlink")
         } else {
-            vals?.contentType?.localizedDescription
+            (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.localizedDescription
                 ?? (isDir ? L10n.t("kind.folder") : L10n.t("kind.document"))
         }
 
@@ -113,7 +116,7 @@ private final class InfoPanelWindowController: NSWindowController, NSWindowDeleg
             rows.append(makeSymlinkRow(targetPath: targetPath, sourceURL: url))
         }
 
-        if !isDir {
+        if kind == S_IFREG && !isDir {
             rows.append(makeChecksumSection(for: url))
         }
 
@@ -334,15 +337,15 @@ private final class InfoPanelWindowController: NSWindowController, NSWindowDeleg
         hashButton.title = L10n.t("info.computing")
         hashTask?.cancel()
         hashTask = Task { @MainActor [weak self] in
-            guard let self else { return }
             do {
                 let digest = try await FileHasher.computeDigests(for: url)
-                guard !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.md5ValueLabel.stringValue = digest.md5
                 self.sha256ValueLabel.stringValue = digest.sha256
                 self.hashResultStack?.isHidden = false
                 self.hashButton.title = L10n.t("info.checksumReady")
             } catch {
+                guard let self, !Task.isCancelled else { return }
                 self.hashButton.isEnabled = true
                 self.hashButton.title = L10n.t("info.computeChecksum")
                 Toast.show(error.localizedDescription, in: self.window)

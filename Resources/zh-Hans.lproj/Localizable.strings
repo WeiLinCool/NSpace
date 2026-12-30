@@ -106,6 +106,7 @@
 "newItem.file" = "未命名";
 "undo.trash" = "移到废纸篓";
 "rename.failed" = "重命名失败";
+"rename.sourceChanged" = "项目已更改或无法访问。请刷新文件夹并核对项目名称。";
 "info.title" = "%@ 简介";
 "info.kind" = "种类：";
 "info.size" = "大小：";
@@ -441,6 +442,7 @@
 "batchRename.case.upper" = "全部大写 (ABC)";
 "batchRename.case.title" = "词首大写 (Abc)";
 "batchRename.issues" = "存在 %d 处名称冲突或无效名";
+"batchRename.sourceChanged" = "部分项目已更改或无法访问，请重新选择。";
 "batchRename.noChanges" = "文件名未发生变化";
 "batchRename.willRename" = "将重命名 %d 项";
 "info.titleMulti" = "多个项目的简介（%d 项）";
@@ -455,3 +457,144 @@
 "info.computeChecksum" = "计算校验和 (MD5 / SHA-256)";
 "info.computing" = "正在计算…";
 "info.checksumReady" = "校验和已就绪";
+
+/* FolderSyncEngine */
+"menu.folderSync" = "同步文件夹…";
+"folderSync.title" = "同步文件夹";
+"folderSync.left" = "左侧";
+"folderSync.right" = "右侧";
+"folderSync.choose" = "选择文件夹…";
+"folderSync.compare" = "比较";
+"folderSync.hint" = "包含隐藏项目。勾选文件夹只会创建目录，请另选要复制的文件。不会删除多余项目。";
+"folderSync.ready" = "点“比较”预览差异，不会更改文件。";
+"folderSync.path" = "相对路径";
+"folderSync.status" = "比较结果";
+"folderSync.direction" = "复制方向";
+"folderSync.leftOnly" = "仅左侧有";
+"folderSync.rightOnly" = "仅右侧有";
+"folderSync.different" = "内容不同";
+"folderSync.identical" = "相同";
+"folderSync.typeConflict" = "类型冲突";
+"folderSync.unsupported" = "不支持";
+"folderSync.link" = "符号链接";
+"folderSync.toRight" = "从左侧到右侧";
+"folderSync.toLeft" = "从右侧到左侧";
+"folderSync.chooseDirection" = "选择方向…";
+"folderSync.selectLeft" = "勾选仅左侧有的项目";
+"folderSync.selectRight" = "勾选仅右侧有的项目";
+"folderSync.clear" = "清除勾选";
+"folderSync.showSame" = "显示相同项";
+"folderSync.pending" = "还有 %ld 个同名文件需要选择复制方向。";
+"folderSync.review" = "核对所选项…";
+"folderSync.reviewHint" = "只列出即将同步的项目。请核对方向，目标文件被替换后无法撤销。";
+"folderSync.summary" = "从左到右 %ld 项 · 从右到左 %ld 项 · 替换 %ld 项";
+"folderSync.allowReplace" = "我同意替换目标位置的 %ld 个同名文件";
+"folderSync.start" = "开始同步";
+"folderSync.close" = "关闭";
+"folderSync.cancelling" = "正在取消，已完成的更改会保留…";
+"folderSync.comparing" = "已比较 %ld 项 · 已读取 %@ · %@";
+"folderSync.executing" = "已处理 %ld / %ld 项 · %@ · %@";
+"folderSync.trash" = "请选择废纸篓以外的文件夹。";
+"folderSync.failed" = "无法继续。请检查两侧的路径和访问权限，再重新比较。";
+"folderSync.result" = "已完成 %ld 项 · 跳过 %ld 项 · 失败 %ld 项 · 已复制 %@";
+
+/* Archive browser */
+"menu.browseArchive" = "浏览压缩包…";
+"archive.browser.extract" = "解压所选项…";
+"archive.browser.loading" = "正在读取压缩包…";
+"archive.browser.empty" = "压缩包里没有项目";
+"archive.browser.encrypted" = "已加密";
+"archive.browser.confirm" = "请选择保存位置。所选的 %ld 项将解压到新建的文件夹，保留压缩包内的目录层级，不覆盖已有文件。本次解压后的内容总计最多 2 GiB。";
+"archive.browser.password" = "压缩包密码";
+"archive.browser.destinationError" = "请在废纸篓以外选择本地文件夹。";
+"archive.browser.extracted" = "已解压到 %@";
+"archive.browser.extracting" = "正在解压所选项…";
+"archive.browser.cancelling" = "正在取消…";
+"archive.browser.readError" = "无法读取压缩包。%@";
+"archive.browser.extractError" = "无法解压所选项。%@";
+
+/* Remote locations */
+"menu.remoteLocations" = "远程位置…";
+
+/* Quick Launch */
+"menu.quickLaunch" = "快捷启动…";
+"quickLaunch.title" = "快捷启动";
+"quickLaunch.filter" = "按名称或路径筛选启动项";
+"quickLaunch.empty" = "点“添加”选择应用、文件、文件夹或工作区。";
+"quickLaunch.hint" = "上下键选择，回车打开，Esc 关闭";
+"quickLaunch.add" = "添加";
+"quickLaunch.pick" = "选择应用、文件或文件夹…";
+"quickLaunch.workspace" = "工作区";
+"quickLaunch.remove" = "从快捷启动移除，保留原文件";
+"quickLaunch.up" = "上移";
+"quickLaunch.down" = "下移";
+"quickLaunch.checking" = "正在检查启动项…";
+"quickLaunch.unsupported" = "不支持脚本、可执行文件或链接";
+"quickLaunch.workspaceUnavailable" = "当前窗格中找不到唯一匹配的工作区";
+"quickLaunch.unavailable" = "目标已更改或无法访问，请重新添加";
+"quickLaunch.openFailed" = "无法打开，请检查目标或默认应用";
+
+/* Desktop */
+"desktop.toggle" = "NSpace 桌面";
+"desktop.close" = "关闭 NSpace 桌面";
+"desktop.arrange" = "排列方式";
+"desktop.openWindow" = "在 NSpace 窗口中显示";
+"desktop.loading" = "正在读取文件夹…";
+"desktop.unavailable" = "无法读取此文件夹。请检查位置和访问权限，然后刷新。";
+"desktop.openFailed" = "部分项目无法打开";
+
+/* Workspace hotkeys */
+"settings.workspaceHotkey.title" = "工作区全局快捷键";
+"settings.workspaceHotkey.note" = "在任意应用中按快捷键即可切换到所选工作区。关闭窗口后可用快捷键重新打开。";
+"settings.workspaceHotkey.modifier" = "请同时按住 ⌘、⌥ 或 ⌃ 中的至少一个键。";
+"settings.workspaceHotkey.conflict" = "此快捷键已被占用，请换一组。";
+"settings.workspaceHotkey.unavailable" = "无法启用这个全局快捷键，请尝试其他组合。";
+"settings.workspaceHotkey.missing" = "工作区的文件夹已移除或无法访问。";
+"settings.workspaceHotkey.clear" = "清除这个工作区的快捷键";
+"settings.workspaceHotkey.tab" = "窗口 %ld · 窗格 %ld · 标签 %ld · %@";
+"settings.workspaceHotkey.closed" = "已关闭 · %@";
+"settings.workspaceHotkey.empty" = "暂无工作区";
+"settings.workspaceHotkey.space" = "空格";
+
+/* Color rules */
+"settings.tab.colorRules" = "着色规则";
+
+/* Folder sync feedback */
+"folderSync.error.folders" = "请选择两个独立的本地文件夹，不能是同一目录，也不能互相包含。";
+"folderSync.error.ambiguousName" = "无法区分文件名。请检查重名或无效的文件名，再重新比较。";
+"folderSync.error.changed" = "文件或路径已改变。请重新比较并核对两侧的版本。";
+"folderSync.error.selection" = "请重新比较，在最新预览中勾选项目并确认同步。";
+"folderSync.error.direction" = "无法按所选方向复制。请检查文件类型、内容和复制方向。";
+"folderSync.error.replacement" = "未授权替换。请核对复制方向，再确认是否允许替换。";
+"folderSync.error.permissions" = "访问被拒绝。请检查来源的读取权限和目标的写入权限。";
+"folderSync.error.space" = "空间或磁盘配额不足。请释放空间后重新比较。";
+"folderSync.error.readOnly" = "目标位于只读卷。请选择可写的目标文件夹。";
+"folderSync.error.missing" = "路径不可用。请检查文件夹是否存在、磁盘是否已连接。";
+"folderSync.error.link" = "路径经过符号链接。请直接选择实际文件夹。";
+"folderSync.error.retry" = "文件系统暂时无法完成操作。请稍后重新比较。";
+"folderSync.error.system" = "文件系统错误（%ld）。请检查磁盘和访问权限，再重新比较。";
+"folderSync.error.targetChanged" = "目标在替换时发生变化，原件保留在“%@”。请先核对这两个文件。";
+"folderSync.error.originalRetained" = "文件已替换，原件仍保留在“%@”。请核对两个文件。";
+"folderSync.error.failedItem" = "失败 · %@";
+"folderSync.error.skippedItem" = "跳过 · %@";
+"folderSync.error.diagnostics" = "显示原始诊断";
+
+/* Archive browser feedback */
+"archive.browser.error.source" = "请检查压缩包是否完整、可读。";
+"archive.browser.error.format" = "请检查压缩包格式和内容。包内不能有链接或不安全的路径。";
+"archive.browser.error.selection" = "请刷新压缩包并重新选择项目。";
+"archive.browser.error.output" = "请刷新压缩包，并选择空间充足的可写文件夹。";
+"archive.browser.error.password" = "请检查压缩包密码和读取权限。";
+"archive.browser.error.retry" = "请稍后重试。";
+"archive.browser.limit.index" = "压缩包超出浏览限制。最多可列出 10 万项（含隐式父目录），路径长度和目录数据大小也有限制。";
+"archive.browser.limit.bytes" = "内容超出大小限制。每次最多解压 2 GiB，压缩 TAR 最多扫描 8 GiB。请减少所选项目或拆分压缩包。";
+"archive.retryFailed" = "仅重试失败项";
+"archive.extractionIncomplete" = "解压未完成。成功 %ld 个，未完成 %ld 个。";
+"archive.sourceChanged" = "项目已更改或不可用，已保留原件。请重新选择。";
+
+/* Folder sync results */
+"folderSync.error.notWritten" = "未写入此目标项。";
+"folderSync.error.rolledBack" = "本次替换已撤销，请核对目标文件。";
+"folderSync.error.swapped" = "已执行替换，当前目标内容尚未确认。";
+"folderSync.error.unverified" = "已执行替换，但无法确认原件位置。请检查目标文件和暂存路径“%@”。";
+"folderSync.error.directoryCreated" = "目录已创建。请检查其位置、权限和时间。";

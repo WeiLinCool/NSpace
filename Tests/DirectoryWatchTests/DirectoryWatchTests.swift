@@ -8,7 +8,7 @@ import DirectoryWatch
 
     private func makeTempDir() throws -> URL {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nspace-dw-\(UUID().uuidString)")
+            .appendingPathComponent("nspace-uitest-dw-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
     }
@@ -43,6 +43,35 @@ import DirectoryWatch
         try await Task.sleep(for: .milliseconds(200))   // 让 FSEventStream 完成调度
         try touch(dir)
         #expect(await waitForIncrease(counter, over: 0, timeoutMS: 1500))
+    }
+
+    @Test func movingAncestorSignalsEvenWhenChildrenAreUntouched() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let parent = dir.appendingPathComponent("parent", isDirectory: true)
+        let watched = parent.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: watched, withIntermediateDirectories: true)
+        let watcher = DirectoryWatch().watch(watched)
+        defer { watcher.stop() }
+        try #require(watcher.startupError == nil)
+        let changed = try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for await _ in watcher.signals where !FileManager.default.fileExists(atPath: watched.path) {
+                    return true
+                }
+                return false
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(4))
+                return false
+            }
+            defer { group.cancelAll() }
+            // 消费者先排空建目录时的事件，不能让旧信号替祖先移动的通知通过测试。
+            try await Task.sleep(for: .milliseconds(450))
+            try FileManager.default.moveItem(at: parent, to: dir.appendingPathComponent("moved"))
+            return try await group.next()
+        }
+        #expect(changed == true)
     }
 
     /// 北极星回归：深层子树变化不得触发信号（FSEvents 递归上报必须被直接子项过滤拦截）

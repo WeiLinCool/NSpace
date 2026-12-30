@@ -67,19 +67,12 @@ final class PathEditorField: NSTextField, NSTextFieldDelegate {
         case empty              // 空输入 = 取消
     }
 
-    /// 用户粘进地址栏的路径串形态千奇百怪：Finder/Safari 复制链接给 `file:///…`（空格还会 percent
-    /// 编码成 %20），终端与文本编辑器复制带尾随换行，拖进终端的带反斜杠转义，有人手打带引号。
-    /// 旧实现只 `trimmingCharacters(in: .whitespaces)`（**不含 \n**）+ 展开 `~`，于是用户报的
-    /// "有时候粘贴文件夹也无法跳转，很奇怪"——不是玄学，是取决于剪贴板里到底是哪种形态。
-    ///
-    /// 这里把输入展开成一串候选解释，调用方取第一个在盘上真实存在者。**原样候选永远排最前**，
-    /// 所以名字里真的含反斜杠/引号的文件不会被"聪明"的反转义误伤。
+    /// 先查原文，再解释剪贴板格式。空白是合法文件名字符，解码、去引号、反转义后的路径也要保留它。
     nonisolated static func candidates(_ raw: String, base: URL?) -> [String] {
         var out: [String] = []
         func push(_ candidate: String) {
-            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            let expanded = (trimmed as NSString).expandingTildeInPath
+            guard !candidate.isEmpty else { return }
+            let expanded = (candidate as NSString).expandingTildeInPath
             let absolute = expanded.hasPrefix("/")
                 ? expanded
                 : (base.map { $0.appendingPathComponent(expanded).path } ?? expanded)
@@ -93,20 +86,27 @@ final class PathEditorField: NSTextField, NSTextFieldDelegate {
             }
         }
 
-        let source = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !source.isEmpty else { return [] }
-        push(source)                                                    // ① 原样（最高优先）
-        if source.lowercased().hasPrefix("file://") {                   // ② Finder/Safari 的 file:// URL
-            if let url = URL(string: source), url.isFileURL { push(url.path) }
-            if let decoded = source.removingPercentEncoding { push(String(decoded.dropFirst(7))) }
-            push(String(source.dropFirst(7)))
+        func isQuoted(_ text: String) -> Bool {
+            guard let quote = text.first, quote == "'" || quote == "\"" else { return false }
+            return text.count >= 2 && text.last == quote
         }
-        if let decoded = source.removingPercentEncoding, decoded != source { push(decoded) }  // ③ 裸 percent 编码
-        if source.count >= 2, let head = source.first, let tail = source.last,                // ④ 成对引号
-           (head == "\"" && tail == "\"") || (head == "'" && tail == "'") {
-            push(String(source.dropFirst().dropLast()))
-        }
-        if source.contains("\\") {                                      // ⑤ 拖进终端那种反斜杠转义
+
+        func addForms(_ source: String) {
+            push(source)
+            if source.lowercased().hasPrefix("file://") {
+                // 混用中文原文和 %20 时，URL 自动补编码会把 %20 变成 %2520，误指向字面量邻居。
+                if let url = URL(string: source, encodingInvalidCharacters: false), url.isFileURL {
+                    push(url.path)
+                } else if let path = source.dropFirst(7).removingPercentEncoding, path.hasPrefix("/") {
+                    push(path)
+                } else if let url = URL(string: source), url.isFileURL {
+                    push(url.path)
+                }
+                return
+            }
+            if let decoded = source.removingPercentEncoding, decoded != source { push(decoded) }
+            if isQuoted(source) { push(String(source.dropFirst().dropLast())) }
+            guard source.contains("\\") else { return }
             var unescaped = ""
             var escaping = false
             for ch in source {
@@ -114,7 +114,24 @@ final class PathEditorField: NSTextField, NSTextFieldDelegate {
                 else if ch == "\\" { escaping = true }
                 else { unescaped.append(ch) }
             }
-            push(unescaped)
+            // 末尾孤立的反斜杠还没输完，不能删掉它跳到另一个已存在的目录。
+            if !escaping { push(unescaped) }
+        }
+
+        addForms(raw)
+        let line = raw.trimmingCharacters(in: .newlines)
+        if line != raw { addForms(line) }
+
+        // 兼容复制时整行缩进的绝对路径（I-54）。先只去缩进，保留名称的尾空格。
+        // 普通绝对路径的尾空格、相对名称的首尾空格均不猜删，找不到就留给用户修改。
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let unindented = line.drop(while: \.isWhitespace)
+        if trimmed != line, isQuoted(trimmed) {
+            addForms(trimmed)
+        } else if unindented.startIndex != line.startIndex,
+                  trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.lowercased().hasPrefix("file://") {
+            addForms(String(unindented))
+            if trimmed != unindented { addForms(trimmed) }
         }
         return out
     }
@@ -128,7 +145,6 @@ final class PathEditorField: NSTextField, NSTextFieldDelegate {
     /// 会阻塞几十秒，在主线程做就是整个 App 转菊花）。
     nonisolated static func resolve(_ raw: String, base: URL?) -> Resolution {
         let list = candidates(raw, base: base)
-        guard !list.isEmpty else { return .empty }
         let fm = FileManager.default
         for path in list {
             var isDir: ObjCBool = false
@@ -147,7 +163,8 @@ final class PathEditorField: NSTextField, NSTextFieldDelegate {
             guard fm.isReadableFile(atPath: path) else { return .unreadable(url) }
             return .directory(url)
         }
-        return .notFound
+        // 只有实际找不到同名项，纯空白输入才视为取消。
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .empty : .notFound
     }
 
     /// 大小写归一。APFS/HFS+ 默认大小写不敏感：用户给的大小写可能与盘上不同，照搬会让面包屑显示

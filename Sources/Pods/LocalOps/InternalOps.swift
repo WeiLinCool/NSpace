@@ -5,31 +5,25 @@ import NSpaceContracts
 
 extension LocalOpsNode {
 
-    // MARK: 重命名（同目录 moveItem 改名；FG-6 失败由 UI 侧原子回滚）
+    // MARK: 重命名（同目录排他改名；FG-6 失败由 UI 侧原子回滚）
 
     private static func pathExistsOrSymlink(_ url: URL) -> Bool {
         var st = stat()
         return lstat(url.path, &st) == 0
     }
 
-    private static func isSameDirectoryEntry(_ a: URL, _ b: URL) -> Bool {
-        var sa = stat()
-        var sb = stat()
-        guard lstat(a.path, &sa) == 0, lstat(b.path, &sb) == 0 else { return false }
-        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
-    }
-
     func renameEntry(_ spec: OperationSpec, context: NodeContext, started: Date) throws -> OperationReceipt {
-        let fm = FileManager.default
-        guard spec.sources.count == 1, let src = spec.sources.first else {
+        guard spec.sources.count == 1, let src = spec.sources.first,
+              src.isFileURL, !src.path.utf8.contains(0) else {
             throw LocalOpsError(.logic, "rename 需要恰好一个源")
         }
         guard let newName = spec.newName, !newName.isEmpty else {
             throw LocalOpsError(.logic, "rename 需要非空新名")
         }
-        guard !newName.contains("/"), newName != ".", newName != ".." else {
+        guard !newName.contains("/"), !newName.utf8.contains(0), newName != ".", newName != ".." else {
             throw LocalOpsError(.logic, "非法文件名: \(newName)")
         }
+        try spec.validateSources()
         guard Self.pathExistsOrSymlink(src) else {
             throw LocalOpsError(.external, "源不存在: \(src.lastPathComponent)", path: src.path)
         }
@@ -40,27 +34,16 @@ extension LocalOpsNode {
             return OperationReceipt(id: context.operationID, filesDone: 0, bytesDone: 0,
                                     duration: Date().timeIntervalSince(started), createdURLs: [src])
         }
-        let dstExists = Self.pathExistsOrSymlink(dst)
-        let sameEntry = dstExists && Self.isSameDirectoryEntry(src, dst)
-        if dstExists && !sameEntry {
-            throw LocalOpsError(.external, "已存在同名项: \(newName)", path: dst.path)
-        }
         context.report(.scanTotals(files: 1, bytes: 0))
-        do {
-            if sameEntry {
-                // APFS/HFS+ 仅大小写或 Unicode 正规化变更：先暂存同级唯一临时名，再落目标名
-                let hop = parent.appendingPathComponent(".nspace-rename-hop-\(UUID().uuidString)")
-                try fm.moveItem(at: src, to: hop)
-                do {
-                    try fm.moveItem(at: hop, to: dst)
-                } catch {
-                    try? fm.moveItem(at: hop, to: src)
-                    throw error
-                }
-            } else {
-                try fm.moveItem(at: src, to: dst)
+        // 排队和进度回调都可能让原路径换人。最后一次检查紧邻系统调用；
+        // 由文件系统排他检查落点，APFS 仅大小写变化也无需中转。
+        try spec.validateSource?(src)
+        guard renamex_np(src.path, dst.path, UInt32(RENAME_EXCL)) == 0 else {
+            let code = errno
+            if code == EEXIST {
+                throw LocalOpsError(.external, "已存在同名项: \(newName)", path: dst.path)
             }
-        } catch {
+            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
             throw LocalOpsError(.external, "重命名失败: \(error.localizedDescription)", path: src.path)
         }
         context.report(.progress(filesDone: 1, bytesDone: 0, currentPath: dst.path))
@@ -115,11 +98,17 @@ extension LocalOpsNode {
 
     // MARK: 移到废纸篓（记录 原URL→回收站URL 对供撤销）
 
-    func trashEntries(_ spec: OperationSpec, context: NodeContext, started: Date) throws -> OperationReceipt {
+    func trashEntries(_ spec: OperationSpec, context: NodeContext, started: Date,
+                      move: (URL) throws -> URL = { source in
+                          var resulting: NSURL?
+                          try FileManager.default.trashItem(at: source, resultingItemURL: &resulting)
+                          return (resulting as URL?) ?? source
+                      }) throws -> OperationReceipt {
         let fm = FileManager.default
         guard !spec.sources.isEmpty else {
             throw LocalOpsError(.logic, "trash 需要至少一个源")
         }
+        try spec.validateSources()
         context.report(.scanTotals(files: spec.sources.count, bytes: 0))
         var pairs: [TrashedItem] = []
         var failures: [OperationFailure] = []
@@ -134,16 +123,16 @@ extension LocalOpsNode {
                                                  message: "源不存在: \(src.lastPathComponent)"))
                 continue
             }
-            var resulting: NSURL?
+            let trashed: URL
             do {
-                try fm.trashItem(at: src, resultingItemURL: &resulting)
+                // 前一项移入废纸篓期间，后一项仍可能被同名替换。
+                try spec.validateSource?(src)
+                trashed = try move(src)
             } catch {
                 failures.append(OperationFailure(url: src, errorClass: .external,
                                                  message: "移到废纸篓失败: \(error.localizedDescription)"))
                 continue
             }
-            // 回收站落点未知时以原名兜底（撤销仍可按原路径尝试）
-            let trashed = (resulting as URL?) ?? src
             pairs.append(TrashedItem(original: src, trashed: trashed))
             done += 1
             context.report(.progress(filesDone: done, bytesDone: 0, currentPath: src.path))

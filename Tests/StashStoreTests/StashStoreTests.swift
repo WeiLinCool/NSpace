@@ -7,7 +7,7 @@ import StashStore
     /// 建临时夹具：存储目录 + 两个真实文件 + 一个真实子目录
     func makeFixture() throws -> (StashStore, dir: URL, fileA: URL, fileB: URL, folder: URL) {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nspace-stash-\(UUID().uuidString)")
+            .appendingPathComponent("nspace-uitest-stash-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fileA = dir.appendingPathComponent("a.txt")
         let fileB = dir.appendingPathComponent("b.txt")
@@ -65,6 +65,49 @@ import StashStore
         #expect(items.count == 2)
         let resolved = items.compactMap { store2.resolve($0)?.standardizedFileURL.path }
         #expect(resolved.contains(fileA.standardizedFileURL.path))
+    }
+
+    @Test func slowReadersSkipObsoleteSnapshotsAndStaleMovesKeepNewItems() async throws {
+        let (store, dir, a, b, folder) = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var first = await store.snapshots().makeAsyncIterator()
+        let old = try await store.add([a, b, folder])
+        var second = await store.snapshots().makeAsyncIterator()
+        #expect(await second.next() == old)
+        try await store.remove(ids: [old[1].id])
+        let replacement = try #require(try await store.add([b]).first)
+        try await store.reorder(ids: [old[2].id, old[1].id, old[2].id, old[0].id])
+        let final = [old[2], old[0], replacement]
+        #expect(await first.next() == final)
+        #expect(await second.next() == final)
+        #expect(await StashStore(directory: dir).all() == final)
+        try await store.clear()
+        try await store.reorder(ids: old.map(\.id))
+        #expect(await first.next() == [])
+        #expect(await second.next() == [])
+        #expect(await StashStore(directory: dir).all() == [])
+    }
+
+    @Test func unreadableArchiveAndFailedSaveDoNotReplaceLastCommit() async throws {
+        let (store, dir, a, b, _) = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appending(path: "stash.json")
+        let invalid = Data("invalid".utf8)
+        try invalid.write(to: file)
+        await #expect(throws: StashError.self) { try await store.add([a]) }
+        #expect(try Data(contentsOf: file) == invalid)
+        try FileManager.default.removeItem(at: file)
+        let added = try await store.add([a])
+        let saved = dir.appending(path: "saved.json")
+        try FileManager.default.moveItem(at: file, to: saved)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        await #expect(throws: StashError.self) { try await store.add([b]) }
+        #expect(await store.all() == added)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: saved, to: file)
+        let retried = try await store.add([b])
+        #expect(retried.count == 1)
+        #expect(await StashStore(directory: dir).all() == added + retried)
     }
 
     @Test func resolveMissingTargetReturnsNil() async throws {

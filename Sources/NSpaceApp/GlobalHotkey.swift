@@ -1,60 +1,236 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// 全局呼出/隐藏热键（M24 用户点名：替代 Raycast 桥接）。
-/// Carbon RegisterEventHotKey——系统认可的全局热键通道，无需辅助功能权限。
-/// 语义：NSpace 在前台 → 隐藏；在后台/被遮挡 → 激活置顶（无窗则开新窗）。
-/// 组合键外部化存 UserDefaults "globalHotkey" = "modsRaw|keyCode|显示串"；默认未设置（设置-通用录制）。
-@MainActor
-enum GlobalHotkey {
-    private static var hotKeyRef: EventHotKeyRef?
-    private static var handlerRef: EventHandlerRef?
+/// Carbon 用虚拟键码区分按键。显示串、键盘布局、Caps Lock 都不参与全局键判重。
+struct GlobalHotkeyChord: Equatable {
+    static let supported: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+    let mods: NSEvent.ModifierFlags
+    let keyCode: UInt32
 
-    static let prefKey = "globalHotkey"
-
-    /// 当前绑定（modsRaw 为 NSEvent.ModifierFlags.rawValue）
-    static var current: (mods: NSEvent.ModifierFlags, keyCode: UInt32, display: String)? {
-        guard let raw = UserDefaults.standard.string(forKey: prefKey) else { return nil }
-        let parts = raw.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
-        guard parts.count == 3, let m = UInt(parts[0]), let k = UInt32(parts[1]) else { return nil }
-        return (NSEvent.ModifierFlags(rawValue: m), k, String(parts[2]))
+    init(mods: NSEvent.ModifierFlags, keyCode: UInt32) {
+        self.mods = mods.intersection(Self.supported)
+        self.keyCode = keyCode
     }
 
-    static func set(mods: NSEvent.ModifierFlags, keyCode: UInt32, display: String) {
-        UserDefaults.standard.set("\(mods.rawValue)|\(keyCode)|\(display)", forKey: prefKey)
-        apply()
+    var carbonMods: UInt32 {
+        var result: UInt32 = 0
+        if mods.contains(.command) { result |= UInt32(cmdKey) }
+        if mods.contains(.option) { result |= UInt32(optionKey) }
+        if mods.contains(.control) { result |= UInt32(controlKey) }
+        if mods.contains(.shift) { result |= UInt32(shiftKey) }
+        return result
+    }
+}
+
+enum GlobalHotkeyError: Error, Equatable {
+    case invalid, conflict, unavailable
+}
+
+/// 显示／隐藏和各工作区共享一个事件处理器。先注册再替换，失败时旧键仍然可用。
+@MainActor
+final class GlobalHotkeyRegistry {
+    enum Action: Hashable { case toggle, workspace(UUID) }
+    typealias Release = @MainActor () -> Void
+    typealias Register = @MainActor (GlobalHotkeyChord, UInt32) throws -> Release
+
+    private struct Registration {
+        let chord: GlobalHotkeyChord
+        let eventID: UInt32
+        let release: Release
+    }
+
+    private let register: Register
+    private var registrations: [Action: Registration] = [:]
+    private var nextID: UInt32 = 1
+
+    init(register: @escaping Register) { self.register = register }
+
+    func bind(_ chord: GlobalHotkeyChord, to action: Action) throws {
+        guard !chord.mods.isEmpty, chord.keyCode < 128 else { throw GlobalHotkeyError.invalid }
+        if registrations[action]?.chord == chord { return }
+        guard !registrations.values.contains(where: { $0.chord == chord }) else {
+            throw GlobalHotkeyError.conflict
+        }
+        // 已排队的旧按键不可投递给刚设的新目标，即便它们用的是同一个组合键。
+        let id = nextID
+        nextID &+= 1
+        let release = try register(chord, id)
+        let new = Registration(chord: chord, eventID: id, release: release)
+        registrations.updateValue(new, forKey: action)?.release()
+    }
+
+    func action(for eventID: UInt32) -> Action? {
+        registrations.first { $0.value.eventID == eventID }?.key
+    }
+
+    func isRegistered(_ action: Action) -> Bool { registrations[action] != nil }
+
+    func remove(_ action: Action) {
+        registrations.removeValue(forKey: action)?.release()
+    }
+
+    func removeAll() {
+        for action in registrations.keys { remove(action) }
+    }
+}
+
+@MainActor
+private enum CarbonHotkeys {
+    nonisolated static let signature: OSType = 0x4E53_5043 // NSPC
+    private static var handler: EventHandlerRef?
+    private static var count = 0
+
+    static func register(_ chord: GlobalHotkeyChord, id: UInt32) throws -> GlobalHotkeyRegistry.Release {
+        // macOS 的符号快捷键不一定占用另一个 RegisterEventHotKey 注册项。
+        var array: Unmanaged<CFArray>?
+        if CopySymbolicHotKeys(&array) == noErr,
+           let keys = array?.takeRetainedValue() as? [[String: Any]],
+           keys.contains(where: {
+               $0[kHISymbolicHotKeyEnabled as String] as? Bool == true &&
+               $0[kHISymbolicHotKeyCode as String] as? UInt32 == chord.keyCode &&
+               $0[kHISymbolicHotKeyModifiers as String] as? UInt32 == chord.carbonMods
+           }) { throw GlobalHotkeyError.conflict }
+
+        let target = GetEventDispatcherTarget()
+        if handler == nil {
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            let status = InstallEventHandler(target, { _, event, _ in
+                var hotkey = EventHotKeyID()
+                guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                        EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size,
+                                        nil, &hotkey) == noErr, hotkey.signature == CarbonHotkeys.signature else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let id = hotkey.id
+                Task { @MainActor in GlobalHotkey.pressed(id) }
+                return noErr
+            }, 1, &spec, nil, &handler)
+            guard status == noErr, handler != nil else { throw GlobalHotkeyError.unavailable }
+        }
+        var ref: EventHotKeyRef?
+        let key = EventHotKeyID(signature: signature, id: id)
+        let status = RegisterEventHotKey(chord.keyCode, chord.carbonMods, key, target,
+                                         UInt32(kEventHotKeyExclusive), &ref)
+        guard status == noErr, let ref else {
+            removeHandlerIfIdle()
+            throw status == eventHotKeyExistsErr ? GlobalHotkeyError.conflict : GlobalHotkeyError.unavailable
+        }
+        count += 1
+        return {
+            UnregisterEventHotKey(ref)
+            count -= 1
+            removeHandlerIfIdle()
+        }
+    }
+
+    private static func removeHandlerIfIdle() {
+        if count == 0, let handler {
+            RemoveEventHandler(handler)
+            self.handler = nil
+        }
+    }
+}
+
+/// 保留 M24 存储格式「modsRaw|keyCode|显示串」和前台隐藏／后台呼出语义。
+@MainActor
+enum GlobalHotkey {
+    static let prefKey = "globalHotkey"
+    static let registry = GlobalHotkeyRegistry(register: CarbonHotkeys.register)
+    static weak var recorder: ShortcutRecordingButton?
+
+    static var current: WorkspaceHotkey? {
+        storedShortcut(UserDefaults.standard.string(forKey: prefKey))
+    }
+
+    /// 旧偏好只有物理键码和显示串。还原菜单使用的字符，不改变存储格式。
+    static func storedShortcut(_ raw: String?) -> WorkspaceHotkey? {
+        guard let raw else { return nil }
+        let parts = raw.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, let m = UInt(parts[0]), let k = UInt32(parts[1]) else { return nil }
+        let display = String(parts[2])
+        let name = String(display.drop(while: { "⌃⌥⇧⌘".contains($0) }))
+        let key: String
+        switch k {
+        case 36: key = "\r"
+        case 48: key = "\t"
+        case 49: key = " "
+        case 51: key = "\u{8}"
+        case 76: key = "\u{3}"
+        case 123: key = "\u{F702}"
+        case 124: key = "\u{F703}"
+        case 125: key = "\u{F701}"
+        case 126: key = "\u{F700}"
+        default:
+            if name.first == "F", let number = Int(name.dropFirst()), (1...35).contains(number),
+               let scalar = UnicodeScalar(0xF703 + number) {
+                key = String(scalar)
+            } else { key = name }
+        }
+        return WorkspaceHotkey(mods: .init(rawValue: m), code: k, key: key, display: display)
+    }
+
+    @discardableResult
+    static func set(mods: NSEvent.ModifierFlags, keyCode: UInt32, display: String) -> Bool {
+        let chord = GlobalHotkeyChord(mods: mods, keyCode: keyCode)
+        let raw = "\(chord.mods.rawValue)|\(keyCode)|\(display)"
+        do {
+            guard let shortcut = storedShortcut(raw), !KeyBindings.conflictsWithLocalShortcut(shortcut),
+                  !WorkspaceHotkeys.shared.contains(chord) else { return false }
+            try registry.bind(chord, to: .toggle)
+        } catch { return false }
+        UserDefaults.standard.set(raw, forKey: prefKey)
+        WorkspaceHotkeys.shared.revalidate()
+        return true
     }
 
     static func clear() {
         UserDefaults.standard.removeObject(forKey: prefKey)
-        apply()
+        registry.remove(.toggle)
+        WorkspaceHotkeys.shared.revalidate()
     }
 
-    /// 依当前偏好（重新）注册；返回是否注册成功（未设置=成功注销也返回 true）
     @discardableResult
     static func apply() -> Bool {
-        unregister()
-        guard let (mods, keyCode, _) = current else { return true }
-        var carbonMods: UInt32 = 0
-        if mods.contains(.command) { carbonMods |= UInt32(cmdKey) }
-        if mods.contains(.option) { carbonMods |= UInt32(optionKey) }
-        if mods.contains(.control) { carbonMods |= UInt32(controlKey) }
-        if mods.contains(.shift) { carbonMods |= UInt32(shiftKey) }
-        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                      eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetEventDispatcherTarget(), { _, _, _ in
-            Task { @MainActor in GlobalHotkey.toggle() }
-            return noErr
-        }, 1, &eventType, nil, &handlerRef)
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4E53_5043) /* "NSPC" */, id: 1)
-        let status = RegisterEventHotKey(keyCode, carbonMods, hotKeyID,
-                                         GetEventDispatcherTarget(), 0, &hotKeyRef)
-        return status == noErr
+        apply(current, to: registry, conflicts: KeyBindings.conflictsWithLocalShortcut)
+    }
+
+    /// 恢复默认菜单项时本地快捷键优先。保留偏好，冲突消失即可重新注册。
+    static func apply(_ shortcut: WorkspaceHotkey?, to registry: GlobalHotkeyRegistry,
+                      conflicts: (WorkspaceHotkey) -> Bool) -> Bool {
+        guard let shortcut else {
+            registry.remove(.toggle)
+            return true
+        }
+        guard !conflicts(shortcut) else {
+            registry.remove(.toggle)
+            return false
+        }
+        do {
+            try registry.bind(shortcut.chord, to: .toggle)
+            return true
+        } catch { return false }
     }
 
     static func unregister() {
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef); Self.hotKeyRef = nil }
-        if let handlerRef { RemoveEventHandler(handlerRef); Self.handlerRef = nil }
+        recorder?.cancel()
+        registry.removeAll()
+    }
+
+    static func routedAction(_ eventID: UInt32, in registry: GlobalHotkeyRegistry) -> GlobalHotkeyRegistry.Action? {
+        guard let action = registry.action(for: eventID) else { return nil }
+        if let recorder {
+            recorder.registeredKeyPressed(action)
+            return nil
+        }
+        return action
+    }
+
+    fileprivate static func pressed(_ eventID: UInt32) {
+        guard let action = routedAction(eventID, in: registry) else { return }
+        switch action {
+        case .toggle: toggle()
+        case .workspace(let id): WorkspaceHotkeys.shared.activate(id)
+        }
     }
 
     /// 呼出/隐藏切换（热键回调；UISelfTest 直接调用作真效果断言）

@@ -10,6 +10,8 @@ public struct SessionTab: Sendable, Codable, Equatable {
     public var includeHidden: Bool
     /// 视图模式原始值（icons/list/columns 的 Int raw）；旧档案缺省 nil=列表
     public var viewMode: Int?
+    /// 标签在会话快照中的稳定标识。旧会话缺省为 nil，由工作区管理器在恢复时分配。
+    public var workspaceID: UUID?
 
     public init(path: String, sortKey: String = "name", sortAscending: Bool = true,
                 includeHidden: Bool = false, viewMode: Int? = nil) {

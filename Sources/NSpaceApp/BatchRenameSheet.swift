@@ -1,16 +1,47 @@
 import AppKit
 import BatchRename
 import NSpaceContracts
+import NSpaceKernel
+
+/// 面板传入的计划必须完整交给内核。若先拆成 [RenamePair]，队列和撤销就只剩路径。
+extension FileOpsCoordinator {
+    func executeBatchRename(pairs plan: BatchRenamePlan, revealIn list: FileRevealTarget?) {
+        guard !plan.pairs.isEmpty else { return }
+        Task { @MainActor in
+            let id = await kernel.submit(plan.operation)
+            for await update in await kernel.projections() where update.id == id && update.state.isTerminal {
+                defer {
+                    grid?.visiblePanes.forEach {
+                        $0.reloadActiveList()
+                        $0.refreshVolumeSpace()
+                    }
+                }
+                guard update.state == .completed, let receipt = await kernel.receipt(id),
+                      !receipt.renamedItems.isEmpty else { return }
+                let undo = plan.reversed(for: receipt.renamedItems)
+                undoManager.registerUndo(withTarget: self) { coordinator in
+                    MainActor.assumeIsolated {
+                        coordinator.executeBatchRename(pairs: undo, revealIn: list)
+                    }
+                }
+                undoManager.setActionName(L10n.t("undo.batchRename"))
+                if let first = receipt.createdURLs.first { list?.prepareReveal(first, rename: false) }
+                Toast.show(L10n.f("toast.batchRenamedN", receipt.filesDone), in: grid?.viewIfLoaded?.window)
+                return
+            }
+        }
+    }
+}
 
 /// 批量重命名面板（驱动 BatchRenamePlanner 实时预览 + BatchRenameNode 原子提交）
 @MainActor
-final class BatchRenameSheetController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
-    private static var live: BatchRenameSheetController?
+final class BatchRenameSheetController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
+    private static var floating: [ObjectIdentifier: BatchRenameSheetController] = [:]
 
     private let panel: NSPanel
-    private let sources: [URL]
+    private let selection: BatchRenameSelection
     private weak var hostWindow: NSWindow?
-    private let onConfirm: ([RenamePair]) -> Void
+    private let onConfirm: (BatchRenamePlan) -> Void
 
     private let modeControl = NSSegmentedControl()
     private let rulePanelsContainer = NSView()
@@ -47,21 +78,29 @@ final class BatchRenameSheetController: NSObject, NSTableViewDataSource, NSTable
     private var previews: [BatchRenamePreview] = []
     private var ruleViews: [NSView] = []
 
-    static func present(sources: [URL], hostWindow: NSWindow?, onConfirm: @escaping ([RenamePair]) -> Void) {
+    static func present(sources: [URL], hostWindow: NSWindow?, onConfirm: @escaping (BatchRenamePlan) -> Void) {
         guard !sources.isEmpty else { return }
         let controller = BatchRenameSheetController(sources: sources, hostWindow: hostWindow, onConfirm: onConfirm)
-        live = controller
         controller.updatePreviews()
         if let hostWindow {
-            hostWindow.beginSheet(controller.panel) { _ in }
+            // 按 sheet 持有控制器。另一窗口开关面板不得释放本窗口按钮的弱 target。
+            hostWindow.beginSheet(controller.panel) { [controller] _ in
+                controller.panel.orderOut(nil)
+            }
         } else {
+            floating[ObjectIdentifier(controller)] = controller
+            controller.panel.delegate = controller
             controller.panel.center()
             controller.panel.makeKeyAndOrderFront(nil)
         }
     }
 
-    private init(sources: [URL], hostWindow: NSWindow?, onConfirm: @escaping ([RenamePair]) -> Void) {
-        self.sources = sources
+    func windowWillClose(_ notification: Notification) {
+        Self.floating.removeValue(forKey: ObjectIdentifier(self))
+    }
+
+    private init(sources: [URL], hostWindow: NSWindow?, onConfirm: @escaping (BatchRenamePlan) -> Void) {
+        self.selection = BatchRenameSelection(sources: sources)
         self.hostWindow = hostWindow
         self.onConfirm = onConfirm
         self.panel = NSPanel(
@@ -343,13 +382,13 @@ final class BatchRenameSheetController: NSObject, NSTableViewDataSource, NSTable
         updatePreviews()
     }
 
-    private func currentRule() -> BatchRenameRule {
+    private func currentRule() -> BatchRenameRule? {
         switch modeControl.selectedSegment {
         case 1:
             return .addAffix(prefix: prefixField.stringValue, suffix: suffixField.stringValue)
         case 2:
-            let start = Int(seqStartField.stringValue) ?? 1
-            let step = max(1, Int(seqStepField.stringValue) ?? 1)
+            guard let start = Int(seqStartField.stringValue),
+                  let step = Int(seqStepField.stringValue), step > 0 else { return nil }
             let padMap = [3, 2, 1, 4]
             let padding = padMap[min(max(0, seqPadPopup.indexOfSelectedItem), padMap.count - 1)]
             let posMap: [BatchRenameSequencePosition] = [.prefix, .suffix, .replace]
@@ -380,8 +419,32 @@ final class BatchRenameSheetController: NSObject, NSTableViewDataSource, NSTable
         }
     }
 
+    private func invalidatePreview(_ message: String) {
+        previews = []
+        tableView.reloadData()
+        statusLabel.textColor = .systemRed
+        statusLabel.stringValue = message
+        applyButton.isEnabled = false
+    }
+
+    /// 同一面板只认最初选中的目录项，改规则或重新输入不能刷新身份基准。
+    private func validateSelection() -> Bool {
+        do {
+            try selection.validate()
+            return true
+        } catch {
+            invalidatePreview(L10n.t("batchRename.sourceChanged"))
+            return false
+        }
+    }
+
     private func updatePreviews() {
-        previews = BatchRenamePlanner.preview(sources: sources, rule: currentRule(), extMode: currentExtMode())
+        guard validateSelection() else { return }
+        guard let rule = currentRule() else {
+            invalidatePreview(L10n.t("batchRename.seqStart") + " / " + L10n.t("batchRename.seqStep") + " ≥ 1")
+            return
+        }
+        previews = BatchRenamePlanner.preview(sources: selection.sources, rule: rule, extMode: currentExtMode())
         tableView.reloadData()
 
         let issues = previews.filter { !$0.isValid }
@@ -402,25 +465,23 @@ final class BatchRenameSheetController: NSObject, NSTableViewDataSource, NSTable
     }
 
     @objc private func cancelTapped() {
-        closeSheet(confirmed: false)
+        closeSheet()
     }
 
     @objc private func applyTapped() {
-        guard applyButton.isEnabled else { return }
-        closeSheet(confirmed: true)
+        guard applyButton.isEnabled, validateSelection() else { return }
+        let pairs = previews.filter(\.changed).map { RenamePair(source: $0.source, newName: $0.newName) }
+        let plan = BatchRenamePlan(pairs: pairs, selection: selection)
+        closeSheet()
+        onConfirm(plan)
     }
 
-    private func closeSheet(confirmed: Bool) {
+    private func closeSheet() {
         if let hostWindow {
             hostWindow.endSheet(panel)
+        } else {
+            panel.close()
         }
-        panel.orderOut(nil)
-        if confirmed {
-            let pairs = previews.filter { $0.changed && $0.isValid }
-                .map { RenamePair(source: $0.source, newName: $0.newName) }
-            onConfirm(pairs)
-        }
-        BatchRenameSheetController.live = nil
     }
 
     // MARK: NSTableViewDataSource / Delegate

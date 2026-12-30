@@ -8,7 +8,7 @@ import NSpaceContracts
 @Suite struct ArchiveEngineTests {
     static func tempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nspace-ar-\(UUID().uuidString)")
+            .appendingPathComponent("nspace-uitest-archive-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }

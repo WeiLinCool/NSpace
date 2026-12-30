@@ -1,6 +1,5 @@
 import AppKit
 import NSpaceContracts
-import ArchiveEngine
 
 /// 右键菜单构造器：按选中态生成菜单；命令按 selector 名路由到各内容视图（列表/图标/分栏）的响应链动作。
 /// target 只需实现同名 @objc 动作即可复用（未实现的动作项自动灰显——诚实禁用）。
@@ -160,6 +159,49 @@ enum FileContextMenuBuilder {
 
     // MARK: 归档项（压缩标题随选中数/名动态；解压仅当选中含支持的归档时出现）
 
+    /// 三视图的旧 action 只传 pane，菜单跟踪期间的选中变化不能把命令转到另一份文件。
+    @MainActor
+    private final class ArchiveActions: NSObject, NSMenuItemValidation {
+        weak var pane: (any FilePaneContent)?
+        weak var window: NSWindow?
+        let selected: Set<URL>
+        let archives: [ArchiveSource]
+
+        init(pane: any FilePaneContent, selection: [FileItem], archives: [ArchiveSource]) {
+            self.pane = pane
+            self.window = pane.viewIfLoaded?.window
+            self.selected = Set(selection.map(\.url))
+            self.archives = archives
+        }
+
+        private var currentPane: (any FilePaneContent)? {
+            guard let pane, let window, pane.viewIfLoaded?.window === window,
+                  window.attachedSheet == nil, pane.isPaneActiveProvider?() != false,
+                  !TrashLocation.isInsideTrash(pane.currentDirectory),
+                  Set(pane.selectedURLs) == selected, archives.allSatisfy(\.canExtract) else { return nil }
+            return pane
+        }
+
+        func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { currentPane != nil }
+
+        // 这里由专用目标接收菜单动作，PaneGrid 的普通文件命令观察者不会替我们对齐响应者。
+        private func preparePane() -> (any FilePaneContent)? {
+            guard let pane = currentPane else { return nil }
+            if pane.isEditingName { return pane }
+            if let text = window?.firstResponder as? NSText, !FileIconItem.isReadOnlyNameEditor(text) { return pane }
+            pane.focusFileView()
+            return pane
+        }
+
+        @objc func extractItems(_ sender: Any?) {
+            if let pane = preparePane() { FileViewActions.extractItems(pane: pane, sources: archives) }
+        }
+
+        @objc func extractItemsTo(_ sender: Any?) {
+            if let pane = preparePane() { FileViewActions.extractItemsTo(pane: pane, sources: archives) }
+        }
+    }
+
     private static func addArchiveItems(_ menu: NSMenu, selection: [FileItem],
                                         single: FileItem?, target: AnyObject) {
         let compressTitle = single != nil
@@ -172,11 +214,18 @@ enum FileContextMenuBuilder {
         compress.image = NSImage(systemSymbolName: "doc.zipper", accessibilityDescription: nil)
         menu.addItem(compress)
 
-        guard selection.contains(where: { ArchiveEngineNode.isSupportedArchive($0.url) }) else { return }
-        add(menu, "menu.extract", #selector(FileListViewController.extractItems(_:)), target,
-            symbol: "arrow.up.bin")
-        add(menu, "menu.extractTo", #selector(FileListViewController.extractItemsTo(_:)), target,
-            symbol: "arrow.up.bin.fill")
+        // 浏览使用本次右键的选区快照，支持范围与整包解压工具独立。
+        if let browse = ArchiveBrowserController.menuItem(selection: selection, target: target) {
+            menu.addItem(browse)
+        }
+
+        let archives = ArchiveSource.archives(in: selection)
+        guard !archives.isEmpty, let pane = target as? any FilePaneContent else { return }
+        let actions = ArchiveActions(pane: pane, selection: selection, archives: archives)
+        add(menu, "menu.extract", #selector(ArchiveActions.extractItems(_:)), actions,
+            symbol: "arrow.up.bin").representedObject = actions
+        add(menu, "menu.extractTo", #selector(ArchiveActions.extractItemsTo(_:)), actions,
+            symbol: "arrow.up.bin.fill").representedObject = actions
     }
 
     // MARK: 构造工具

@@ -1,0 +1,9 @@
+"sync.selected" = "Selected %ld";
+"sync.directoryWarnings" = "Folder warnings %ld";
+"sync.verifying" = "Processed %ld / %ld · Verifying the replacement. Cancelling stops subsequent items. · %@";
+"sync.recoveryItem" = "Staging or original item skipped";
+"sync.parentWarning" = "Warning for an automatically created parent folder · %@";
+"sync.metadataFailed" = "The folder was created but its attributes could not be restored. Check its permissions and dates.";
+"sync.unfinishedDirectory" = "The new folder was kept. Some items are unfinished and folder attributes have not been restored.";
+"sync.stagingRetained" = "A staging item could not be removed and may be incomplete. Check the location below.";
+"sync.stagingUnverified" = "The identity or location of a staging item could not be verified. Check the path below before deleting anything.";

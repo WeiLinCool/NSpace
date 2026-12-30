@@ -21,8 +21,19 @@ extension ArchiveEngineNode {
         let isTarGz = options.format.lowercased() == "tar.gz"
         let ext = isTarGz ? "tar.gz" : "zip"
 
-        // 全部选中项共享同一父目录（文件管理器选中恒来自单一目录），作为 zip/tar 的相对根
+        // 工具只接收相对名称。不同目录里的同名文件不能用首项的父目录替代。
         let sourcesParent = spec.sources[0].deletingLastPathComponent()
+        var parent = stat()
+        guard stat(sourcesParent.path, &parent) == 0,
+              spec.sources.allSatisfy({ source in
+                  var candidate = stat()
+                  return source.isFileURL && !source.path.utf8.contains(0)
+                      && !["", "/", ".", ".."].contains(source.lastPathComponent)
+                      && stat(source.deletingLastPathComponent().path, &candidate) == 0
+                      && candidate.st_dev == parent.st_dev && candidate.st_ino == parent.st_ino
+              }) else {
+            throw ArchiveError(.logic, "请只选择同一目录内的项目进行压缩")
+        }
         let outputDir = spec.destination ?? sourcesParent
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: outputDir.path, isDirectory: &isDir), isDir.boolValue else {
@@ -39,28 +50,33 @@ extension ArchiveEngineNode {
             let parentName = sourcesParent.lastPathComponent
             baseName = (parentName.isEmpty || parentName == "/") ? "Archive" : parentName
         }
+        guard !baseName.utf8.contains(47), !baseName.utf8.contains(0),
+              options.password?.utf8.contains(0) != true else {
+            throw ArchiveError(.logic, "请检查归档名称和密码")
+        }
         let finalName = uniqueArchiveName(base: baseName, ext: ext, in: outputDir)
 
-        let inputBytes = spec.sources.reduce(Int64(0)) { $0 + Self.treeSize($1) }
+        let tarInputs = isTarGz ? try TarInputs(spec.sources) : nil
+        let inputBytes = tarInputs?.bytes ?? spec.sources.reduce(Int64(0)) { $0 + Self.treeSize($1) }
         context.report(.scanTotals(files: 1, bytes: inputBytes))
         context.report(.progress(filesDone: 0, bytesDone: 0, currentPath: finalName))
 
         // 暂存目录（目标目录内隐藏，同卷）；产物先落此处，成功再原子搬出
-        let staging = outputDir.appendingPathComponent(".nspace-archive-\(UUID().uuidString)")
-        try Self.makeDir(staging)
-        defer { try? fm.removeItem(at: staging) }
-        let stagedArchive = staging.appendingPathComponent(finalName)
+        let output = try ArchiveOutput(directory: outputDir, purpose: .archive)
+        let stagedArchive = output.url.appendingPathComponent(finalName)
 
-        let names = spec.sources.map(\.lastPathComponent)
+        // ./ 同时避免选项、stdin（"-"）和 bsdtar 的 @归档 展开。
+        let names = spec.sources.map { "./" + $0.lastPathComponent }
         do {
-            if isTarGz {
+            if let tarInputs {
                 // tar 无内建加密：口令被忽略（Contract 已注明）
                 try await runArchiveTool(Tools.tar,
-                    ["-czf", stagedArchive.path, "-C", sourcesParent.path] + names)
+                    ["-czf", stagedArchive.path] + tarInputs.options + ["-C", sourcesParent.path] + names)
+                try tarInputs.verify(stagedArchive, relativeTo: sourcesParent)
             } else {
-                var args = ["-r", "-q"]
+                var args = ["-r", "-q", "-nw", "-MM"]
                 if let pw = options.password, !pw.isEmpty { args += ["-P", pw] }  // ZipCrypto 弱加密
-                args += [stagedArchive.path] + names
+                args += [stagedArchive.path, "--"] + names
                 // cwd = 共同父目录 → 归档内为相对路径（不含绝对前缀）
                 try await runArchiveTool(Tools.zip, args, cwd: sourcesParent)
             }
@@ -68,14 +84,8 @@ extension ArchiveEngineNode {
             throw CancellationError()   // defer 清理暂存目录（含 zip 的 zi* 临时文件），最终名从未出现
         }
 
-        // 成功：把归档搬到最终落点（搬前复检唯一名，防并发新建撞名）
-        let landedName = uniqueArchiveName(base: baseName, ext: ext, in: outputDir)
-        let landed = outputDir.appendingPathComponent(landedName)
-        do {
-            try fm.moveItem(at: stagedArchive, to: landed)
-        } catch {
-            throw ArchiveError(.external, "归档落地失败: \(error.localizedDescription)", path: landed.path)
-        }
+        let landed = try output.publish(child: finalName, base: baseName, ext: ext)
+        let landedName = landed.lastPathComponent
         // 进度以"已处理输入字节"为分子分母（Process 无细粒度，压缩后到达 100%）；归档实体见 createdURLs
         context.report(.progress(filesDone: 1, bytesDone: inputBytes, currentPath: landedName))
         return OperationReceipt(id: context.operationID, filesDone: 1, bytesDone: inputBytes,
@@ -85,107 +95,199 @@ extension ArchiveEngineNode {
     // MARK: 解压
 
     func extract(_ spec: OperationSpec, context: NodeContext, started: Date) async throws -> OperationReceipt {
-        let fm = FileManager.default
         guard !spec.sources.isEmpty else {
             throw ArchiveError(.logic, "extract 需要至少一个源")
         }
         let options = spec.archiveOptions ?? ArchiveOptions()
 
-        // 预检：全部源存在且格式可识别（否则 logic：调用方不该派进不支持的类型）
-        for src in spec.sources {
-            guard fm.fileExists(atPath: src.path) else {
-                throw ArchiveError(.external, "压缩包不存在: \(src.lastPathComponent)", path: src.path)
-            }
-            guard ArchiveFormat.detect(src) != nil else {
-                throw ArchiveError(.logic, "无法识别的归档格式: \(src.lastPathComponent)", path: src.path)
-            }
-        }
-
-        let totalBytes = spec.sources.reduce(Int64(0)) { $0 + Self.fileSize($1) }
-        context.report(.scanTotals(files: spec.sources.count, bytes: totalBytes))
-
+        var active = 0
         var created: [URL] = []
+        var failures: [OperationFailure] = []
         var done = 0
         var bytesDone: Int64 = 0
-        for src in spec.sources {
-            context.report(.progress(filesDone: done, bytesDone: bytesDone, currentPath: src.lastPathComponent))
-            let landed = try await extractOne(src, options: options)
-            created.append(contentsOf: landed)
-            done += 1
-            bytesDone += Self.fileSize(src)
-            context.report(.progress(filesDone: done, bytesDone: bytesDone, currentPath: src.lastPathComponent))
+        do {
+            // 先整批预检。入队时的校验也必须在轮到节点执行时重新调用。
+            for (index, src) in spec.sources.enumerated() {
+                active = index
+                guard Self.canBrowse(src), !src.path.utf8.contains(0) else {
+                    throw ArchiveError(.logic, "无法识别的归档格式: \(src.lastPathComponent)", path: src.path)
+                }
+                var info = stat()
+                guard lstat(src.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                    throw ArchiveError(.external, "压缩包必须是已存在的普通文件，不接受目录或符号链接", path: src.path)
+                }
+                try spec.validateSource?(src)
+            }
+
+            let totalBytes = spec.sources.reduce(Int64(0)) { $0 + Self.fileSize($1) }
+            context.report(.scanTotals(files: spec.sources.count, bytes: totalBytes))
+
+            // 全部解码且校验通过前，不发布任何一包。
+            var prepared: [PreparedExtraction] = []
+            for (index, src) in spec.sources.enumerated() {
+                active = index
+                try Task.checkCancellation()
+                context.report(.progress(filesDone: 0, bytesDone: 0, currentPath: src.lastPathComponent))
+                prepared.append(try await prepareExtraction(src, options: options, validateSource: spec.validateSource))
+            }
+            if prepared.count > 1 {
+                for (index, item) in prepared.enumerated() {
+                    active = index
+                    try item.validate()
+                }
+            }
+            for (index, item) in prepared.enumerated() {
+                active = index
+                try item.publish(into: &created)
+                done += 1
+                bytesDone += item.identity.size
+                context.report(.progress(filesDone: done, bytesDone: bytesDone, currentPath: item.archive.lastPathComponent))
+            }
+        } catch {
+            // 带前置条件的命令即便尚未发布也回报失败源，内核据 failures 判定失败。
+            // 保留旧调用和取消的抛错语义。已发布的文件可能已被用户编辑，不能按路径回删。
+            guard !created.isEmpty || (spec.validateSource != nil && !(error is CancellationError)) else { throw error }
+            let src = spec.sources[active]
+            let classified = error as? any ClassifiedError
+            let reason = error is CancellationError ? "已取消" : (classified?.localizedDescription ?? error.localizedDescription)
+            let message = created.first.map {
+                "\(src.lastPathComponent) 未完成：\(reason)。已保留 \(created.count) 项，首项为 \($0.path)"
+            } ?? reason
+            failures.append(OperationFailure(url: src, errorClass: classified?.errorClass ?? .external, message: message))
+            for index in done..<spec.sources.count where index != active {
+                failures.append(OperationFailure(url: spec.sources[index], errorClass: .external,
+                                                 message: "同批归档未完成，该包未发布"))
+            }
         }
         return OperationReceipt(id: context.operationID, filesDone: done, bytesDone: bytesDone,
-                                duration: Date().timeIntervalSince(started), createdURLs: created)
+                                duration: Date().timeIntervalSince(started), createdURLs: created, failures: failures)
     }
 
-    /// 解一个压缩包，返回落地的顶层 URL 列表（供 UI 选中）。暂存目录保证取消/出错不留半成品。
-    private func extractOne(_ archive: URL, options: ArchiveOptions) async throws -> [URL] {
-        let fm = FileManager.default
+    private typealias SourceValidator = @Sendable (URL) throws -> Void
+
+    private func prepareExtraction(_ archive: URL, options: ArchiveOptions,
+                                   validateSource: SourceValidator?) async throws -> PreparedExtraction {
         guard let format = ArchiveFormat.detect(archive) else {
             throw ArchiveError(.logic, "无法识别的归档格式: \(archive.lastPathComponent)", path: archive.path)
         }
+        guard archive.isFileURL, !archive.path.utf8.contains(0),
+              options.password?.utf8.contains(0) != true else {
+            throw ArchiveError(.logic, "请检查归档路径和密码")
+        }
+        let fd = try ArchiveBrowser.openFile(archive)
+        let source = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? source.close() }
+        let identity = try ArchiveIdentity(fd)
+        try identity.validateOpened(fd, at: archive, using: validateSource)
         let targetBaseDir = options.extractInto ?? archive.deletingLastPathComponent()
         try Self.makeDir(targetBaseDir)  // extractInto 可能尚不存在
 
-        let staging = targetBaseDir.appendingPathComponent(".nspace-extract-\(UUID().uuidString)")
-        try Self.makeDir(staging)
-        var stagingAlive = true
-        defer { if stagingAlive { try? fm.removeItem(at: staging) } }
+        var output = try ArchiveOutput(directory: targetBaseDir, purpose: .extract)
+        let staging = output.url
 
         // 落地到暂存目录
         do {
             switch format {
             case .zip:
+                let zip = try ZIPDirectory(fd, browsing: false)
+                let input = try zip.unzipInput(original: source, in: staging)
                 var args = ["-o", "-q"]
                 if let pw = options.password, !pw.isEmpty { args += ["-P", pw] }
-                args += [archive.path, "-d", staging.path]
-                try await runArchiveTool(Tools.unzip, args)
-            case .tarGz:
-                try await runArchiveTool(Tools.tar, ["-xzf", archive.path, "-C", staging.path])
-            case .tarBz2:
-                try await runArchiveTool(Tools.tar, ["-xjf", archive.path, "-C", staging.path])
-            case .tarXz:
-                try await runArchiveTool(Tools.tar, ["-xJf", archive.path, "-C", staging.path])
-            case .tar:
-                try await runArchiveTool(Tools.tar, ["-xf", archive.path, "-C", staging.path])
+                // Info-ZIP 会自己展开路径中的 []、*、?。给它可 seek 的字面量文件描述符。
+                args += ["/dev/fd/0", "-d", staging.path]
+                try await runArchiveTool(Tools.unzip, args, stdinFrom: input)
+                let verifier = try ArchiveVerification(output: output)
+                try zip.forEachPath(verifier.verify)
+            case .tarGz, .tarBz2, .tarXz, .tar:
+                output = try await extractTar(archive, format: format, source: source, output: output)
             case .gzip, .bzip2, .xz:
-                try await extractSingleStream(archive, format: format, into: staging)
+                try await extractSingleStream(archive, source: source, format: format, into: staging)
             }
         } catch is CancellationError {
             throw CancellationError()   // defer 清理暂存目录
         }
 
         // 暂存目录内的顶层条目 = 真实解出的顶层（比预读列表更可靠）
-        let children = (try? fm.contentsOfDirectory(at: staging,
-            includingPropertiesForKeys: nil, options: [])) ?? []
-        let topCount = children.count
+        let children = try ArchiveVerification.children(of: output, wrap: options.createWrapper)
+        guard try ArchiveIdentity(fd) == identity else { throw ArchiveBrowser.changed }
+        let wrapper = options.createWrapper && children.count > 1 ? Self.archiveStemName(archive, format: format) : nil
+        return PreparedExtraction(archive: archive, identity: identity, output: output, children: children,
+                                  wrapper: wrapper, validateSource: validateSource)
+    }
 
-        var landed: [URL] = []
-        if options.createWrapper && topCount > 1 {
-            // 包裹语义：顶层多于一个 → 先建同名包裹文件夹（即把整个暂存目录改名为包裹目录）
-            let stem = Self.archiveStemName(archive, format: format)
-            let wrapperName = uniqueArchiveName(base: stem, ext: "", in: targetBaseDir)
-            let wrapper = targetBaseDir.appendingPathComponent(wrapperName)
-            try fm.moveItem(at: staging, to: wrapper)
-            stagingAlive = false   // 暂存目录已被改名为包裹目录，defer 不再删
-            landed = [wrapper]
-        } else {
-            // 只有一个条目（或不要包裹）→ 忽略包裹，逐个搬到目标目录（同名覆盖，呼应 unzip -o 语义）
+    private struct PreparedExtraction {
+        let archive: URL
+        let identity: ArchiveIdentity
+        let output: ArchiveOutput
+        let children: [URL]
+        let wrapper: String?
+        let validateSource: SourceValidator?
+
+        func validate() throws {
+            try Task.checkCancellation()
+            let current = try ArchiveBrowser.openFile(archive)
+            defer { close(current) }
+            guard try ArchiveIdentity(current) == identity else { throw ArchiveBrowser.changed }
+            try identity.validateOpened(current, at: archive, using: validateSource)
+            try output.validateLocation()
+        }
+
+        func publish(into landed: inout [URL]) throws {
+            try validate()
+            if let stem = wrapper {
+                let base = ["", ".", ".."].contains(stem) ? "Archive" : stem
+                landed.append(try output.publish(child: nil, base: base))
+                return
+            }
             for child in children {
-                let dest = targetBaseDir.appendingPathComponent(child.lastPathComponent)
-                if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
-                try fm.moveItem(at: child, to: dest)
-                landed.append(dest)
+                let ext = child.pathExtension
+                let base = ext.isEmpty ? child.lastPathComponent : child.deletingPathExtension().lastPathComponent
+                landed.append(try output.publish(child: child.lastPathComponent, base: base, ext: ext))
             }
         }
-        return landed
+    }
+
+    private func extractTar(_ archive: URL, format: ArchiveFormat, source: FileHandle,
+                            output: ArchiveOutput) async throws -> ArchiveOutput {
+        let fd = source.fileDescriptor
+        if format == .tarGz { try GzipIntegrity.verify(fd, check: Task.checkCancellation) }
+        func inspect(_ verifier: ArchiveVerification?) throws -> Bool {
+            try source.seek(toOffset: 0)
+            var literal = false, metadata = false
+            _ = try ArchiveReader.scan(fd, archive: archive, format: format, check: Task.checkCancellation,
+                                       wholeTarEntry: { path, directory, size, isMetadata in
+                if isMetadata { metadata = true; return }
+                if TarInputs.isSidecarName(path) { literal = true }
+                try verifier?.verify(path, directory: directory, size: size)
+            })
+            return literal && !metadata
+        }
+        var result = output
+        try source.seek(toOffset: 0)
+        do {
+            try await runArchiveTool(Tools.tar, ["-xf", "-", "--xattrs", "-C", output.url.path], stdinFrom: source)
+        } catch let error as ArchiveError {
+            // macOS tar 默认恢复 AppleDouble 属性。仅当包中只有普通 ._ 文件时，才可在
+            // 独立暂存区关闭该选项重试，避免以丢失真正的元数据换取成功。
+            guard try inspect(nil) else { throw error }
+            try output.validateLocation()
+            result = try ArchiveOutput(directory: output.directory, purpose: .extract)
+            try source.seek(toOffset: 0)
+            try await runArchiveTool(Tools.tar, ["-xf", "-", "--xattrs", "-C", result.url.path, "--options", "tar:!mac-ext"],
+                                     stdinFrom: source)
+        }
+        _ = try inspect(ArchiveVerification(output: result))
+        return result
     }
 
     /// 单流压缩（.gz/.bz2/.xz/.Z）：解压到暂存目录内的单个输出文件（stdout 重定向）
-    private func extractSingleStream(_ archive: URL, format: ArchiveFormat, into staging: URL) async throws {
+    private func extractSingleStream(_ archive: URL, source: FileHandle,
+                                     format: ArchiveFormat, into staging: URL) async throws {
         let fm = FileManager.default
         let outName = ArchiveFormat.singleStreamOutputName(for: archive)
+        guard !["", ".", ".."].contains(outName) else {
+            throw ArchiveError(.external, "无法确定解压文件名，请先重命名压缩包")
+        }
         let outURL = staging.appendingPathComponent(outName)
         guard fm.createFile(atPath: outURL.path, contents: Data()) else {
             throw ArchiveError(.external, "无法创建解压输出: \(outName)", path: outURL.path)
@@ -193,9 +295,9 @@ extension ArchiveEngineNode {
         let handle = try FileHandle(forWritingTo: outURL)
         defer { try? handle.close() }
         switch format {
-        case .gzip: try await runArchiveTool(Tools.gunzip, ["-c", archive.path], stdoutTo: handle)
-        case .bzip2: try await runArchiveTool(Tools.bunzip2, ["-c", archive.path], stdoutTo: handle)
-        case .xz: try await runArchiveTool(Tools.xz, ["-dc", archive.path], stdoutTo: handle)
+        case .gzip: try await runArchiveTool(Tools.gunzip, ["-c"], stdoutTo: handle, stdinFrom: source)
+        case .bzip2: try await runArchiveTool(Tools.bunzip2, ["-c"], stdoutTo: handle, stdinFrom: source)
+        case .xz: try await runArchiveTool(Tools.xz, ["-dc"], stdoutTo: handle, stdinFrom: source)
         default: break
         }
     }
@@ -204,8 +306,8 @@ extension ArchiveEngineNode {
 
     /// 运行归档工具并把退码归类：0=成功；取消=CancellationError；非0=external(带 stderr 摘要)
     private func runArchiveTool(_ tool: String, _ args: [String], cwd: URL? = nil,
-                               stdoutTo: FileHandle? = nil) async throws {
-        let result = try await runTool(tool, args, cwd: cwd, stdoutTo: stdoutTo)
+                               stdoutTo: FileHandle? = nil, stdinFrom: FileHandle? = nil) async throws {
+        let result = try await runTool(tool, args, cwd: cwd, stdoutTo: stdoutTo, stdinFrom: stdinFrom)
         if Task.isCancelled { throw CancellationError() }
         if result.status != 0 {
             let summary = Self.stderrSummary(result.stderr)

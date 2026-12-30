@@ -45,14 +45,20 @@ struct ConflictDecisionMachine {
 
 // MARK: - 冲突裁决 Arbiter（内核经此在活动窗口就地弹自绘 sheet）
 
-/// 无状态 → 线程安全（@unchecked Sendable，仅在 MainActor 上触碰 UI）。
-final class ConflictSheet: ConflictArbiter, @unchecked Sendable {
+@MainActor
+final class ConflictSheet: ConflictArbiter {
+    private let hostWindow: (UUID) -> NSWindow?
+
+    // 进度浮窗也可能成为 keyWindow。只在开始裁决时选择一次宿主。
+    init(hostWindow: @escaping (UUID) -> NSWindow? = { _ in NSApp.mainWindow ?? NSApp.keyWindow }) {
+        self.hostWindow = hostWindow
+    }
+
     func arbitrate(operation id: UUID, conflicts: [FileConflict]) async -> [URL: ConflictDecision]? {
-        await withCheckedContinuation { (cont: CheckedContinuation<[URL: ConflictDecision]?, Never>) in
-            Task { @MainActor in
-                ConflictSheetController.present(conflicts) { cont.resume(returning: $0) }
-            }
-        }
+        guard !Task.isCancelled else { return nil }
+        guard !conflicts.isEmpty else { return [:] }
+        guard let host = hostWindow(id) else { return nil }
+        return await ConflictSheetController(conflicts: conflicts, host: host).resolve()
     }
 
     // MARK: UISelfTest headless seam（绝不弹真模态——看门狗会挂死；只驱动决议状态机验批量/推进/取消）
@@ -93,12 +99,10 @@ final class ConflictSheet: ConflictArbiter, @unchecked Sendable {
 
 @MainActor
 private final class ConflictSheetController: NSObject {
-    private static var live: ConflictSheetController?   // 生命周期锚（sheet 存活期间持有自己）
-
     private let panel: NSPanel
     private let hostWindow: NSWindow
     private var machine: ConflictDecisionMachine
-    private let completion: ([URL: ConflictDecision]?) -> Void
+    private var continuation: CheckedContinuation<[URL: ConflictDecision]?, Never>?
 
     // 内容控件（逐冲突重配置）
     private let titleLabel = NSTextField(labelWithString: "")
@@ -117,37 +121,43 @@ private final class ConflictSheetController: NSObject {
     private var keepBothButton: NSButton?
     private var currentConflict: FileConflict?
 
-    static func present(_ conflicts: [FileConflict],
-                        completion: @escaping ([URL: ConflictDecision]?) -> Void) {
-        guard let host = NSApp.keyWindow ?? NSApp.mainWindow, !conflicts.isEmpty else {
-            completion(conflicts.isEmpty ? [:] : nil); return
-        }
-        let c = ConflictSheetController(conflicts: conflicts, host: host, completion: completion)
-        live = c
-        c.start()
-    }
-
-    private init(conflicts: [FileConflict], host: NSWindow,
-                 completion: @escaping ([URL: ConflictDecision]?) -> Void) {
+    init(conflicts: [FileConflict], host: NSWindow) {
         self.hostWindow = host
         self.machine = ConflictDecisionMachine(conflicts)
-        self.completion = completion
         self.panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 248),
                              styleMask: [.titled], backing: .buffered, defer: false)
         super.init()
         buildContent()
     }
 
-    private func start() {
-        guard let conflict = machine.currentConflict else { finish(machine.result); return }
+    /// 每次裁决独立持有自己的面板。取消只捕获这一次请求，即使宿主已切换或再次弹窗。
+    func resolve() async -> [URL: ConflictDecision]? {
+        guard let conflict = machine.currentConflict else { return machine.result }
         configure(for: conflict)
-        hostWindow.beginSheet(panel) { _ in }   // 决议经按钮 action 走 finish(endSheet)，此回调不承载结果
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                guard !Task.isCancelled else { finish(nil, endSheet: false); return }
+                for window in [hostWindow, panel] {
+                    NotificationCenter.default.addObserver(self, selector: #selector(windowClosing),
+                                                           name: NSWindow.willCloseNotification, object: window)
+                }
+                hostWindow.beginSheet(panel) { [weak self] _ in
+                    self?.finish(nil, endSheet: false)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.finish(nil) }
+        }
+        return Task.isCancelled ? nil : result
     }
 
-    /// UISelfTest：无模态构建并配置首冲突，返回面板窗口供截图/断言（不 beginSheet，不持 live）
+    @objc private func windowClosing(_ notification: Notification) { finish(nil) }
+
+    /// UISelfTest：无模态构建并配置首冲突，返回面板窗口供截图/断言（不 beginSheet）
     static func uiTestPanel(_ conflicts: [FileConflict], host: NSWindow) -> NSWindow? {
         guard let first = conflicts.first else { return nil }
-        let c = ConflictSheetController(conflicts: conflicts, host: host, completion: { _ in })
+        let c = ConflictSheetController(conflicts: conflicts, host: host)
         c.configure(for: first)
         c.panel.layoutIfNeeded()
         return c.panel
@@ -202,7 +212,7 @@ private final class ConflictSheetController: NSObject {
         guard isRenameValid(name) else { NSSound.beep(); return }
         apply(.rename(name))
     }
-    @objc private func onCancel() { machine.cancel(); finish(nil) }
+    @objc private func onCancel() { finish(nil) }
 
     private func isRenameValid(_ name: String) -> Bool {
         guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return false }
@@ -216,15 +226,19 @@ private final class ConflictSheetController: NSObject {
     }
 
     private func apply(_ d: ConflictDecision) {
+        guard continuation != nil else { return }
         if applyFolderCheck.state == .on { machine.decideCurrentFolder(d) } else { machine.decideCurrent(d) }
         if let next = machine.currentConflict { configure(for: next) } else { finish(machine.result) }
     }
 
-    private func finish(_ decisions: [URL: ConflictDecision]?) {
-        hostWindow.endSheet(panel)
+    private func finish(_ decisions: [URL: ConflictDecision]?, endSheet: Bool = true) {
+        // endSheet 可能同步回调。先取走唯一的恢复权，再触碰 AppKit。
+        guard let continuation else { return }
+        self.continuation = nil
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+        if endSheet { hostWindow.endSheet(panel) }
         panel.orderOut(nil)
-        completion(decisions)
-        ConflictSheetController.live = nil
+        continuation.resume(returning: decisions)
     }
 
     // MARK: 布局构建（4pt 网格；保留 M27 四按钮 + 跳过/自定义重命名）

@@ -21,6 +21,8 @@ final class PaneViewController: NSViewController {
         var viewMode: PaneViewMode = .list
         var iconVC: FileIconGridViewController?
         var columnVC: FileColumnViewController?
+        var columnQuery = ""
+        var needsDirectoryRetry = false
 
         init(browser: BrowserState, model: DirectoryViewModel, listVC: FileListViewController) {
             self.browser = browser
@@ -73,7 +75,8 @@ final class PaneViewController: NSViewController {
     private let pathHint = NSTextField(labelWithString: "")
     private var pathHintFadeWorkItem: DispatchWorkItem?
     private let filterBar = PaneFilterBar()
-    private var filterBarHeight: NSLayoutConstraint!
+    private var filterText = ""
+    private var contentTop: NSLayoutConstraint!
     private let contentContainer = NSView()
     private let statusBar = StatusBarView()
     private(set) var isActivePane = false
@@ -187,8 +190,8 @@ final class PaneViewController: NSViewController {
         filterBar.isHidden = true
         filterBar.onQueryChanged = { [weak self] q in
             guard let self else { return }
+            self.filterText = q
             self.activeTab.model.filterQuery = q
-            self.updateStatusCounts()
         }
         filterBar.onDismissAndFocusView = { [weak self] in
             self?.setFilterBarVisible(false)
@@ -204,7 +207,8 @@ final class PaneViewController: NSViewController {
             sub.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(sub)
         }
-        filterBarHeight = filterBar.heightAnchor.constraint(equalToConstant: 0)
+        // 过滤条自带 24pt 高度约束；收起时只收回它占用的内容区间距。
+        contentTop = contentContainer.topAnchor.constraint(equalTo: separator.bottomAnchor)
         NSLayoutConstraint.activate([
             // fullSizeContentView 下内容延伸到标题栏底下：顶部控件必须锚 safeArea 顶，
             // 否则被工具栏遮住（窗格标签栏退役后这个顶由地址栏接手）
@@ -218,8 +222,7 @@ final class PaneViewController: NSViewController {
             filterBar.topAnchor.constraint(equalTo: separator.bottomAnchor),
             filterBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             filterBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            filterBarHeight,
-            contentContainer.topAnchor.constraint(equalTo: filterBar.bottomAnchor),
+            contentTop,
             contentContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             contentContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             contentContainer.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
@@ -228,6 +231,7 @@ final class PaneViewController: NSViewController {
             statusBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
         view = root
+        syncFilter()
         mountActiveTab()
         refreshChrome()
     }
@@ -241,7 +245,8 @@ final class PaneViewController: NSViewController {
             old.model.stopWatching()      // 换上下文：不留任何后台监听
             quiesceContent(of: old)       // 三视图在飞任务全取消
             for vc in [old.listVC as NSViewController?, old.iconVC, old.columnVC].compactMap({ $0 }) {
-                vc.view.removeFromSuperview()
+                (vc as? any FilePaneContent)?.coordinator = nil
+                vc.viewIfLoaded?.removeFromSuperview()
                 vc.removeFromParent()
             }
         }
@@ -254,6 +259,11 @@ final class PaneViewController: NSViewController {
             sort: SortSpec(key: defaultSortKey, ascending: Preferences.defaultSortAscending,
                            foldersFirst: Preferences.foldersFirst)
         )
+        // 在各视图消费快照前先同步过滤条，尤其不能让分栏的旧行继续响应全选。
+        model.addOnUpdate { [weak self, weak model] in
+            guard let self, self.tab?.model === model, self.isViewLoaded else { return }
+            self.syncFilter()
+        }
         let listVC = FileListViewController(model: model)
         listVC.coordinator = coordinator
         listVC.isPaneActiveProvider = isPaneActiveProvider
@@ -262,14 +272,15 @@ final class PaneViewController: NSViewController {
         listVC.onInteract = { [weak self] in self?.onRequestFocus?() }
         // 状态栏数据源：快照应用/选中变化 → 仅当该上下文仍是当前的才刷新计数
         listVC.onContentChange = { [weak self, weak listVC] in
-            guard let self, self.activeTab.listVC === listVC else { return }
+            guard let self, self.activeTab.listVC === listVC, self.activeTab.viewMode == .list else { return }
             self.updateStatusCounts()
         }
         listVC.onSelectionChange = { [weak self, weak listVC] in
-            guard let self, self.activeTab.listVC === listVC else { return }
+            guard let self, self.activeTab.listVC === listVC, self.activeTab.viewMode == .list else { return }
             self.updateStatusCounts()
         }
         let fresh = Tab(browser: browser, model: model, listVC: listVC)
+        model.addOnError { [weak fresh] _ in fresh?.needsDirectoryRetry = true }
         fresh.viewMode = PaneViewMode(rawValue: Preferences.defaultViewModeRaw) ?? .list
         tab = fresh
         return fresh
@@ -284,11 +295,11 @@ final class PaneViewController: NSViewController {
         vc.onNavigate = { [weak self] target in self?.navigate(to: target) }
         vc.onInteract = { [weak self] in self?.onRequestFocus?() }
         vc.onContentChange = { [weak self, weak tab] in
-            guard let self, let tab, self.tab === tab else { return }
+            guard let self, let tab, self.tab === tab, tab.viewMode == .icons else { return }
             self.updateStatusCounts()
         }
         vc.onSelectionChange = { [weak self, weak tab] in
-            guard let self, let tab, self.tab === tab else { return }
+            guard let self, let tab, self.tab === tab, tab.viewMode == .icons else { return }
             self.updateStatusCounts()
         }
         tab.iconVC = vc
@@ -299,12 +310,19 @@ final class PaneViewController: NSViewController {
     private func ensureColumnVC(for tab: Tab) -> FileColumnViewController {
         if let vc = tab.columnVC { return vc }
         let vc = FileColumnViewController(model: tab.model)
+        tab.columnQuery = tab.model.filterQuery
         vc.coordinator = coordinator
         vc.isPaneActiveProvider = isPaneActiveProvider
-        vc.onNavigate = { [weak self] target in self?.navigate(to: target) }
+        vc.onNavigate = { [weak self, weak vc] target in
+            guard let self, let vc, self.tab?.columnVC === vc, self.tab?.viewMode == .columns else { return }
+            // 全选、清选、选中文件也会回报本列目录；这不是下钻，不能因此撤销筛选。
+            if !self.filterBar.isHidden,
+               target.standardizedFileURL.path == self.activeTab.browser.current.standardizedFileURL.path { return }
+            self.navigate(to: target)
+        }
         vc.onInteract = { [weak self] in self?.onRequestFocus?() }
-        vc.onSelectionChange = { [weak self, weak tab] in
-            guard let self, let tab, self.tab === tab else { return }
+        vc.onSelectionChange = { [weak self, weak vc] in
+            guard let self, self.tab?.columnVC === vc, self.tab?.viewMode == .columns else { return }
             self.updateStatusCounts()
         }
         tab.columnVC = vc
@@ -436,9 +454,8 @@ final class PaneViewController: NSViewController {
     }
 
     @objc func toggleFilterBar(_ sender: Any?) {
-        let show = filterBar.isHidden
-        setFilterBarVisible(show)
-        if show {
+        if filterBar.isHidden {
+            setFilterBarVisible(true)
             filterBar.focusField()
         } else {
             filterBar.clearAndDismiss()
@@ -448,11 +465,55 @@ final class PaneViewController: NSViewController {
     func setFilterBarVisible(_ visible: Bool) {
         guard isViewLoaded else { return }
         filterBar.isHidden = !visible
-        filterBarHeight.constant = visible ? 24 : 0
-        if !visible && !activeTab.model.filterQuery.isEmpty {
+        contentTop.constant = visible ? 24 : 0
+        if !visible {
+            filterText = ""
+            filterBar.setQueryText("")
+            filterBar.updateCounts(shown: 0, total: 0, filtering: false)
             activeTab.model.filterQuery = ""
         }
         view.needsLayout = true
+    }
+
+    private func syncFilter() {
+        let tab = activeTab
+        let query = tab.model.filterQuery
+        // 程序化设值也走同一入口；正在输入时不回写 field editor，保留插入点和组字。
+        if filterText != query {
+            filterText = query
+            filterBar.setQueryText(query)
+            if !query.isEmpty { setFilterBarVisible(true) }
+        }
+        if let columns = tab.columnVC, tab.columnQuery != query { syncColumnFilter(columns) }
+        if tab.viewMode == .columns { updateStatusCounts() }
+    }
+
+    /// 分栏独立异步读盘。沿用旧列直到读完会让 ⌘A、文件命令命中上一轮的行。
+    private func syncColumnFilter(_ columns: FileColumnViewController) {
+        let tab = activeTab
+        let sameDirectory = columns.currentDirectory.standardizedFileURL.path == tab.model.directory.standardizedFileURL.path
+        // 空列尚在读取时会按最新查询交付，可直接复用，不必为连续输入重启任务。
+        if sameDirectory, columns.columns.count == 1, let unit = columns.columns.first,
+           unit.isLoading, unit.items.isEmpty {
+            tab.columnQuery = tab.model.filterQuery
+            return
+        }
+        let focused = columns.viewIfLoaded?.window?.firstResponder === columns.focusTarget
+        let kept = sameDirectory ? DirectoryViewModel.filterItems(columns.selectedItems, query: tab.model.filterQuery) : []
+        discardColumns()
+        guard tab.viewMode == .columns else { return }
+        mountActiveTab()
+        tab.columnVC?.columns.last?.desiredSelection = Set(kept.map(\.url))
+        if focused { focusFileView() }
+    }
+
+    private func discardColumns() {
+        guard let columns = activeTab.columnVC else { return }
+        activeTab.columnVC = nil
+        columns.coordinator = nil
+        columns.suspend()
+        columns.viewIfLoaded?.removeFromSuperview()
+        columns.removeFromParent()
     }
 
     /// 当前活动内容视图的选中数（甲板动作按钮校验用）
@@ -584,9 +645,15 @@ final class PaneViewController: NSViewController {
     }
 
     private func applyLocation() {
+        activeTab.needsDirectoryRetry = false
+        let target = activeTab.browser.current
+        // 换目录由 navigate 静默清除查询并撤下旧行。提前清除会短暂发布旧目录的全部项目。
+        // 原地导航保留快照，因此仍须同步重新计算可见行。
+        if activeTab.model.directory.standardizedFileURL.path == target.standardizedFileURL.path {
+            activeTab.model.filterQuery = ""
+        }
+        activeTab.model.navigate(to: target)
         setFilterBarVisible(false)
-        filterBar.setQueryText("")
-        activeTab.model.navigate(to: activeTab.browser.current)
         // 分栏模式：列链联动（沿当前链下钻原地扩列，跳转则重建列链）
         if activeTab.viewMode == .columns {
             activeTab.columnVC?.showDirectory(activeTab.browser.current)
@@ -602,6 +669,8 @@ final class PaneViewController: NSViewController {
         // 读盘途中切视图模式：待定位目标还挂在旧视图上，不搬过去就永久丢失，
         // 而且会在旧视图里留成日后突然"幽灵跳选"并抢焦点的定时炸弹。先取走，挂到新视图上。
         let carriedReveal = takePendingReveal()
+        // 过滤列挂起后不再接收快照，不能在下次切回时带回已撤销的选中或旧行。
+        if activeTab.viewMode == .columns, activeTab.model.isFiltering { discardColumns() }
         activeTab.viewMode = mode
         mountActiveTab()
         restoreSelection(carried)
@@ -628,11 +697,11 @@ final class PaneViewController: NSViewController {
     }
 
     private func restoreSelection(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        // 空选区也要覆盖缓存视图的旧选中，否则切回后命令会重新命中旧行。
         switch activeTab.viewMode {
         case .list: activeTab.listVC.select(urls: urls)
         case .icons: activeTab.iconVC?.select(urls: urls)
-        case .columns: activeTab.columnVC?.select(urls: urls)
+        case .columns: if !urls.isEmpty { activeTab.columnVC?.select(urls: urls) }
         }
     }
 
@@ -655,15 +724,23 @@ final class PaneViewController: NSViewController {
         refreshChrome()
     }
 
-    /// 按快照重建浏览上下文（路径已消失回退个人目录——容错矩阵）
-    func restoreSession(_ pane: SessionPane) {
+    /// 有跨会话引用的标签不能把临时离线的路径改写成个人目录。保留原址交给
+    /// 目录视图显示读取错误，手动导航仍然直接改变标签位置。
+    func restoreSession(_ pane: SessionPane, workspaceID: UUID? = nil,
+                        isReferenced: (UUID) -> Bool = { id in
+                            WorkspaceHotkeys.shared.references(id) ||
+                                MainWindowController.workspaceIDs(in: Preferences.quickLaunchItems).contains(id)
+                        }) {
         let fm = FileManager.default
         let st = pane.tab
         var isDir: ObjCBool = false
-        let url = (fm.fileExists(atPath: st.path, isDirectory: &isDir) && isDir.boolValue)
-            ? URL(fileURLWithPath: st.path)
+        let exists = fm.fileExists(atPath: st.path, isDirectory: &isDir) && isDir.boolValue
+        let keepPath = !exists && st.path.hasPrefix("/") && workspaceID.map(isReferenced) == true
+        let url = exists || keepPath
+            ? URL(fileURLWithPath: st.path, isDirectory: true)
             : fm.homeDirectoryForCurrentUser
         let fresh = installTab(at: url)
+        fresh.needsDirectoryRetry = keepPath
         let targetKey = SortSpec.Key(rawValue: st.sortKey) ?? fresh.model.sort.key
         fresh.model.configureInitial(
             includeHidden: st.includeHidden,
@@ -672,10 +749,21 @@ final class PaneViewController: NSViewController {
         if let raw = st.viewMode, let vm = PaneViewMode(rawValue: raw) {
             fresh.viewMode = vm
         }
+        // 整窗恢复也会更换收起窗格的上下文。列表一装载就会读盘，先让新模型继承挂起态。
+        if isPaneSuspended { fresh.model.suspend() }
         if isViewLoaded {
+            // 筛选只在当前浏览上下文有效。先换模型再收起共享筛选条，避免发布旧目录全量快照。
+            setFilterBarVisible(false)
             mountActiveTab()
             refreshChrome()
         }
+    }
+
+    func retryOfflineWorkspace() {
+        guard activeTab.needsDirectoryRetry else { return }
+        activeTab.needsDirectoryRetry = false
+        // 重试同一目录不产生导航历史，也不清除用户的过滤条件。
+        reloadActiveList()
     }
 
     // MARK: 活动窗格高亮 / 非活动窗格暗化
@@ -897,8 +985,10 @@ final class PaneViewController: NSViewController {
     /// 视图模式感知的对外定位入口（外部 reveal / open-in-NSpace / 搜索定位 / 打开新窗选中 共用）：
     /// 先设目录再调本方法即可——各视图的 pending 机制会在异步读目录完成后落选中（I-44）。
     func reveal(_ url: URL) {
-        if url.lastPathComponent.hasPrefix(".") && !activeTab.model.includeHidden {
+        if !activeTab.model.includeHidden, Self.isHiddenItem(url) {
             activeTab.model.includeHidden = true
+            // 分栏单独读目录，需重启尚未完成的读取，否则旧结果会让定位提前失效。
+            if activeTab.viewMode == .columns { activeTab.columnVC?.reloadAllColumns() }
         }
         revealAfterLoad(url)
     }
